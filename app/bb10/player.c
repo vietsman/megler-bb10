@@ -1353,6 +1353,7 @@ int main(int argc, char **argv)
     if (!megler_init(&cfg)) player_log("megler_init: this process cannot run Android code");
     player_phone_begin();
     mg_egl_set_provider(player_egl_resolve);
+    mg_egl_set_native(true);
 
     report = apk_report_kept(apk, splits);
     java = report && strstr(report, "\"engine\":\"java\"") != NULL;
