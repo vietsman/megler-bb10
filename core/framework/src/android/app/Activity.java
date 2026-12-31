@@ -403,7 +403,7 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
     }
     public boolean onKeyLongPress(int code, KeyEvent e) { return false; }
     public boolean onKeyUp(int code, KeyEvent e) {
-        if (code == KeyEvent.KEYCODE_BACK && !e.isCanceled()) { onBackPressed(); return true; }
+        if (code == KeyEvent.KEYCODE_BACK && e.isTracking() && !e.isCanceled()) { onBackPressed(); return true; }
         return false;
     }
     public boolean onKeyMultiple(int code, int n, KeyEvent e) { return false; }
