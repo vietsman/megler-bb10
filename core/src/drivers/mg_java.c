@@ -993,6 +993,12 @@ N(Native_adbClearKeys)
 /* The package name the hosted Google Play services go by (megler_run_config.gms_package): a microG of another name, MicroG RE's. */
 static const char *gms_package(void) { return J.config->gms_package ? J.config->gms_package : "com.google.android.gms"; }
 N(Native_gmsPackage) { c->ret.l = mg_dvm_new_string(gms_package()); }
+/* Whether the shared mgcagent daemon serves Google Play services (megler_run_config.gms_backend). */
+static bool gms_mgcagent(const megler_run_config *config)
+{
+    return config && config->gms_backend && !strcmp(config->gms_backend, "mgcagent");
+}
+N(Native_gmsMgcAgent) { c->ret.z = gms_mgcagent(J.config); }
 /*
  * The screen as it is now (mg_run_surface: megler_run_config's until megler_set_surface says otherwise), for DisplayMetrics,
  * Configuration, Display and the windows' layout; the framework asks again when an EV_SURFACE event says it changed.
@@ -1120,6 +1126,7 @@ static MG_HOSTCB void gms_boot_wait(void *arg)
 static bool gms_boot_hold(void)
 {
     mg_thread *t;
+    if (gms_mgcagent(mg_run_config())) return false;
 #if defined(__QNXNTO__) || MG_HOST_WINDOWS
     if (mg_flag_kept("gms-boot-at-once")) return false;
 #else
@@ -3383,6 +3390,7 @@ static const mg_jhle k_native[] = {
     { "megler/Native", "adbSettingsChanged", NULL, Native_adbSettingsChanged },
     { "megler/Native", "adbClearKeys", NULL, Native_adbClearKeys },
     { "megler/Native", "gmsPackage", NULL, Native_gmsPackage },
+    { "megler/Native", "gmsMgcAgent", NULL, Native_gmsMgcAgent },
     { "megler/Native", "screenWidth", NULL, Native_screenWidth },
     { "megler/Native", "waitForShell", NULL, Native_waitForShell },
     { "megler/Native", "screenHeight", NULL, Native_screenHeight },
@@ -5577,8 +5585,10 @@ static void mount_apk(void)
         mg_fs_mount("/system/priv-app/GmsCore/GmsCore.apk", J.config->gms_apk_path);
         if (J.config->gms_splits_dir) mount_gms_splits();
         /* (Their code compiled ahead of time, where an app's compile out of sight made it: artvm/mg_artvm.c, compile_gms.) */
-        if (mg_artvm_flagged()) mg_artvm_gms_mount();
-        mg_run_services_scanned(megler_storage_dir(), J.config->gms_apk_path);
+        if (!gms_mgcagent(J.config)) {
+            if (mg_artvm_flagged()) mg_artvm_gms_mount();
+            mg_run_services_scanned(megler_storage_dir(), J.config->gms_apk_path);
+        }
     }
     if (J.config->gsf_apk_path && strcmp(J.package, "com.google.android.gsf"))
         mg_fs_mount("/system/priv-app/GoogleServicesFramework/GoogleServicesFramework.apk", J.config->gsf_apk_path);
@@ -6373,7 +6383,7 @@ static bool java_start(const megler_run_config *config, const mg_apk_info *info)
         if (!J.split_isolated[i]) mg_artvm_note_split(config->split_apks[i], J.split_names[i]);
     }
     /* (Under ART, Google Play services' APKs that run in this app's process, for their code compiled ahead of time once.) */
-    if (config->gms_apk_path && strcmp(J.package, "com.google.android.gms") && strcmp(J.package, gms_package()))
+    if (config->gms_apk_path && strcmp(J.package, "com.google.android.gms") && strcmp(J.package, gms_package()) && !gms_mgcagent(config))
         mg_artvm_note_gms(config->gms_apk_path, config->gms_splits_dir);
     if (config->gsf_apk_path && strcmp(J.package, "com.google.android.gsf")) mg_artvm_note_gsf(config->gsf_apk_path);
     no_news_yet();

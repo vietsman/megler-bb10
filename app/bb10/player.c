@@ -1309,7 +1309,7 @@ int main(int argc, char **argv)
                 return 5;
             }
         }
-        player_services(package[0] ? package : NULL, &run.gms_apk_path, &run.gms_splits_dir, &run.gsf_apk_path);
+        player_services(package[0] ? package : NULL, &run.gms_apk_path, &run.gms_splits_dir, &run.gsf_apk_path, &run.gms_backend);
         i = compile_main(&run, package, beside, more, in_place, second);
         fflush(NULL);
         _exit(i);
@@ -1471,7 +1471,7 @@ int main(int argc, char **argv)
         run.camera = player_camera_host();
         run.wifi = player_wifi_host();
         run.bluetooth = player_bluetooth_host();
-        player_services(package[0] ? package : NULL, &run.gms_apk_path, &run.gms_splits_dir, &run.gsf_apk_path);
+        player_services(package[0] ? package : NULL, &run.gms_apk_path, &run.gms_splits_dir, &run.gsf_apk_path, &run.gms_backend);
         run.keyboard = player_keyboard_host();
         run.system = player_system_host();
         player_permissions_host(&run.system);

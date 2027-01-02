@@ -3005,6 +3005,12 @@ typedef struct megler_run_config {
      * whose process Android ended (megler.KeptTask); one that ended its own process there too, which the core knows itself. Any other begins at its first page. 0, from a shell that cannot say: nothing is kept.
      */
     int ended_unseen;
+    /*
+     * Which backend serves Google Play services: NULL or "apk": the APK named by gms_apk_path runs in the app's process
+     * (Google's own Play services or a legacy microG APK); "mgcagent": the shared mgcagent daemon serves GmsCore, and
+     * gms_apk_path is a metadata-only GMS manifest APK for package and component resolution.
+     */
+    const char *gms_backend;
 } megler_run_config;
 /* megler_run_config.ended_unseen: the shell cannot say; the app itself, a fault or a restart of the phone ended it, or it has not run yet (Windows: ApplicationExecutionState.NotRunning); the system did,
    while the user did not see it (Terminated); the user did (ClosedByUser). */

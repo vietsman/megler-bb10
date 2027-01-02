@@ -197,11 +197,13 @@ void player_settings_apply(const char *package, int *density)
 }
 
 /*
- * Google Play services for an app, as the W10M shell's player chooses them (player/Session.cpp there): Google's own where
- * the library has it (apks/com.google.android.gms.apk, its splits beside it) unless the app or Megler is set to microG
- * (megler.googleServices / app.<package>.googleServices = "microg"); microG's (services/microg.apk) otherwise. Google
- * Play Store always goes with Google's own when it is there (with microG its front page had no Android ID). The Google
- * Services Framework (services/gsf.apk) goes with either. Paths in `out` (kept for the run), NULL where there is none.
+ * Google Play services for an app: Google's own where the library has it (apks/com.google.android.gms.apk, its splits
+ * beside it) unless the app or Megler is set to microG (megler.googleServices / app.<package>.googleServices = "microg");
+ * mgcagent otherwise (services/mgcagent-gms.apk is the metadata-only GMS manifest APK the framework resolves package and
+ * components from; the shared mgcagent daemon serves GmsCore). A legacy services/microg.apk remains a fallback for a
+ * library that has no mgcagent metadata. Google Play Store always goes with Google's own when it is there (with microG
+ * its front page had no Android ID). The Google Services Framework (services/gsf.apk) goes with either. Paths in `out`
+ * (kept for the run), NULL where there is none; *backend is "mgcagent", "apk", or NULL.
  */
 #define SHARED_DIR "/accounts/1000/shared/misc/megler"
 
@@ -213,32 +215,40 @@ static bool exists(const char *p)
     return true;
 }
 
-void player_services(const char *package, const char **gms, const char **gms_splits, const char **gsf)
+void player_services(const char *package, const char **gms, const char **gms_splits, const char **gsf, const char **backend)
 {
     static char gms_path[300], splits_path[300], gsf_path[300];
     char v[64];
-    bool play_store, want_microg, google;
+    bool play_store, want_microg, google, mgcagent;
     const char *what;
     load();
     play_store = package && !strcmp(package, "com.android.vending");
     want_microg = !play_store && setting(package, "googleServices", v, sizeof(v)) && !strcmp(v, "microg");
     google = exists(SHARED_DIR "/apks/com.google.android.gms.apk");
-    *gms = *gms_splits = *gsf = NULL;
+    mgcagent = exists(SHARED_DIR "/services/mgcagent-gms.apk");
+    *gms = *gms_splits = *gsf = *backend = NULL;
     if (package && !strcmp(package, "com.google.android.gms")) {
         what = "none: the app is Google Play services itself";
     } else if (google && !want_microg) {
         snprintf(gms_path, sizeof(gms_path), "%s", SHARED_DIR "/apks/com.google.android.gms.apk");
         snprintf(splits_path, sizeof(splits_path), "%s", SHARED_DIR "/apks/com.google.android.gms.apk.splits");
         *gms = gms_path;
+        *backend = "apk";
         {
             FILE *probe = fopen(splits_path, "r");
             if (probe) { fclose(probe); *gms_splits = splits_path; }
         }
         what = "Google's own";
+    } else if (mgcagent) {
+        snprintf(gms_path, sizeof(gms_path), "%s", SHARED_DIR "/services/mgcagent-gms.apk");
+        *gms = gms_path;
+        *backend = "mgcagent";
+        what = want_microg ? "mgcagent's (metadata only)" : "mgcagent's (Google's own is not in the library)";
     } else if (exists(SHARED_DIR "/services/microg.apk")) {
         snprintf(gms_path, sizeof(gms_path), "%s", SHARED_DIR "/services/microg.apk");
         *gms = gms_path;
-        what = want_microg ? "microG's" : "microG's (Google's own is not in the library)";
+        *backend = "apk";
+        what = want_microg ? "microG's (legacy APK)" : "microG's legacy APK (Google's own is not in the library)";
     } else {
         what = "none: neither Google's own nor microG's is there";
     }

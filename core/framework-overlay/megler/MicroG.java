@@ -123,16 +123,20 @@ public final class MicroG {
     }
     /** Whether a component is one of GmsCore's activities (activity), which run in its scope here: asked of every activity an
         app starts, and none is until GmsCore was read for one (activity), so it is not read for the answer. */
-    public static boolean hosts(Manifest.Component c) { MicroG g = loaded(); return g != null && c != null && g.activities != null && g.activities().contains(c); }
+    public static boolean hosts(Manifest.Component c) { if (MgcAgent.active()) return false; MicroG g = loaded(); return g != null && c != null && g.activities != null && g.activities().contains(c); }
     /** An activity of GmsCore's, made in its class scope, its Application made first as for anything of GmsCore's that runs here. */
     public static Activity newActivity(String cls) throws Exception {
+        if (MgcAgent.active()) throw new IllegalStateException("Google Play services' activities are served by mgcagent");
         MicroG g = get();
         g.application();
         return (Activity) g.loader().loadClass(cls).newInstance();
     }
     /** The context GmsCore's activities here are based on, and their Application. */
-    public static Context activityBase() { MicroG g = get(); return g == null ? null : g.context; }
-    public static Application activityApplication() throws Exception { MicroG g = get(); return g == null ? null : g.application(); }
+    public static Context activityBase() { if (MgcAgent.active()) return null; MicroG g = get(); return g == null ? null : g.context; }
+    public static Application activityApplication() throws Exception {
+        if (MgcAgent.active()) throw new IllegalStateException("Google Play services are served by mgcagent");
+        MicroG g = get(); return g == null ? null : g.application();
+    }
     /* (The package asked for first: get() reads GmsCore's manifest the first time, 3.8 s on a Lumia 650, and Android System
        WebView's start asks for its own package's context so -- inside TikTok Lite's cookie lock, which held its every request,
        its servers' speed tests too, until then; package 628.) */
@@ -272,6 +276,7 @@ public final class MicroG {
     }
     /** Whether the Google Play services hosted here are microG's (its classes are org.microg's), not Google's own. */
     public static boolean isMicroG() {
+        if (MgcAgent.active()) return true;
         MicroG g = loaded();
         if (g != null) return g.microg();
         if (basic() == null) return false;
@@ -296,6 +301,7 @@ public final class MicroG {
     public static ContentProvider provider(String authority, Context from) {
         // (Every authority but the app's own and Android's few asks here: ContentResolver.)
         if (!mayBeGmsAuthority(authority)) return null;
+        if (MgcAgent.active()) return MgcAgent.provider(authority, from);
         MicroG g = get();
         if (g == null) return null;
         // (only theirs is an ask of theirs: once they were read, every authority the app has not asks here)
@@ -649,6 +655,7 @@ public final class MicroG {
      * exported or not (microG's GoogleLoginService is not).
      */
     public static boolean bindAsSystem(Intent intent, ServiceConnection conn) {
+        if (MgcAgent.active()) return intent != null && MgcAgent.bindAsSystem(intent, conn);
         MicroG g = get();
         return g != null && g.find(intent, true) != null && bind(g.context, intent, conn);
     }
@@ -666,6 +673,7 @@ public final class MicroG {
      */
     public static IBinder bindAsSystemNow(Intent intent, long timeoutMs) {
         if (!mayBeGms(intent)) return null;
+        if (MgcAgent.active()) return MgcAgent.bindAsSystemNow(intent, timeoutMs);
         final MicroG g = get();
         final Entry e = g == null ? null : g.find(intent, true);
         if (e == null) return null;
@@ -718,11 +726,13 @@ public final class MicroG {
        their statics apart -- the flags provider's PhenotypeFlag was never set up (Must call PhenotypeFlag.init() first). */
     /** GmsCore's class loader, made if it was not yet; null where there is no GmsCore (for KeyStoreProvider's old file). */
     static ClassLoader gmsLoader() {
+        if (MgcAgent.active()) return null;
         MicroG g = get();
         try { return g != null ? g.loader() : null; } catch (RuntimeException e) { return null; }
     }
     /** Whether an intent is for one of their components in an app's process: a screen of theirs runs there. */
     static boolean runsHere(Intent i) {
+        if (MgcAgent.active()) return false;
         return !GooglePackages.GMS.equals(Native.packageName())
             && GooglePackages.GMS.equals(i.getComponent() != null ? i.getComponent().getPackageName() : i.getPackage());
     }
@@ -732,6 +742,7 @@ public final class MicroG {
      * a scope of the app's own other processes is a ServiceClassLoader too, and is not theirs.
      */
     static boolean isGmsLoader(ClassLoader l) {
+        if (MgcAgent.active()) return false;
         MicroG g = loaded();
         ClassLoader gms = g == null ? null : g.loader;
         if (gms == null) return false;
@@ -746,6 +757,7 @@ public final class MicroG {
      * looked at: every call of an app's into a provider of its own asks this (megler.Callers).
      */
     public static boolean calledByHosted() {
+        if (MgcAgent.active()) return false;
         MicroG g = loaded();
         if (g == null || g.loader == null) return false;
         return !GooglePackages.GMS.equals(Native.packageName()) && isGmsLoader(dalvik.system.VMStack.getClosestUserClassLoader());
@@ -922,6 +934,7 @@ public final class MicroG {
     }
     /** Whether nothing is left to prepare before Google Play services do something here: their Application is there, or they run elsewhere, or are not here. */
     static boolean prepared() {
+        if (MgcAgent.active()) return true;
         final MicroG g = loaded();
         return g == null || g.created || remote();
     }
@@ -930,6 +943,7 @@ public final class MicroG {
      * attached here. What fails is done again on the main thread as it is needed.
      */
     static void prepare() {
+        if (MgcAgent.active()) return;
         final MicroG g = loaded();
         if (g == null || g.created) return;
         final long began = SystemClock.uptimeMillis();
@@ -992,6 +1006,7 @@ public final class MicroG {
     /** microG's Application, made and created once, on the first thing of microG's that runs here: on the main thread, or before that on a thread of theirs (prepare), which the main one then waits for. */
     private volatile boolean created;
     private Application application() throws Exception {
+        if (MgcAgent.active()) throw new IllegalStateException("Google Play services are served by mgcagent");
         if (created) return application;
         synchronized (making) {
             if (created) return application;
@@ -1019,6 +1034,7 @@ public final class MicroG {
         if (intent == null) return false;
         String pkg = intent.getComponent() == null ? intent.getPackage() : intent.getComponent().getPackageName();
         if (!GooglePackages.GMS.equals(pkg)) return false;
+        if (MgcAgent.active()) { asked("broadcasts", String.valueOf(intent.getAction()), byApp(from)); return MgcAgent.send(from, intent); }
         MicroG g = get();
         if (g == null) return false;
         asked("broadcasts", String.valueOf(intent.getAction()), byApp(from));
@@ -1031,6 +1047,7 @@ public final class MicroG {
      * system sends it to Google Play services: exported or not, whatever names the intent.
      */
     public static boolean sendAsSystem(Intent intent) {
+        if (MgcAgent.active()) return intent != null && MgcAgent.sendAsSystem(intent);
         MicroG g = get();
         if (g == null || intent == null) return false;
         if (remote()) { Ipc.broadcast(GooglePackages.GMS, new Intent(intent).setPackage(GooglePackages.GMS)); return true; }
@@ -1051,6 +1068,7 @@ public final class MicroG {
     /** One of those broadcasts, naming no package nor component, to microG's receivers too: from microG, to all that take it; from the app, to the exported ones. */
     public static void sendImplicit(Context from, Intent intent) {
         if (intent == null || intent.getComponent() != null || intent.getPackage() != null || !IMPLICIT.contains(intent.getAction())) return;
+        if (MgcAgent.active()) { asked("broadcasts", intent.getAction(), byApp(from)); MgcAgent.sendImplicit(from, intent); return; }
         MicroG g = get();
         if (g == null) return;
         asked("broadcasts", intent.getAction(), byApp(from));
@@ -1081,6 +1099,7 @@ public final class MicroG {
      * services' shared folder: every app's microG sees it). Google's own Play services registers the device itself.
      */
     private void registrationOn() {
+        if (MgcAgent.active()) return;
         if (!microg()) return;
         SharedPreferences p = context.getSharedPreferences(GooglePackages.GMS + "_preferences", 0);
         if (p.contains("checkin_enable_service")) return;
@@ -1096,6 +1115,7 @@ public final class MicroG {
      * without that work.)
      */
     private void messages() {
+        if (MgcAgent.active()) return;
         boolean takes = takes(Manifest.services, "com.google.firebase.MESSAGING_EVENT") || takes(Manifest.receivers, "com.google.android.c2dm.intent.RECEIVE");
         android.util.Log.i("MicroG", "Google Play services: " + (takes ? "the connection for the app's cloud messages is asked for" : "the app takes no cloud messages, no connection is made for them"));
         if (takes) start(context, new Intent().setClassName(GooglePackages.GMS, MESSAGES));
@@ -1112,6 +1132,7 @@ public final class MicroG {
      * are off, as they are until the user turns them on.
      */
     private void boot() {
+        if (MgcAgent.active()) return;
         /*
          * The flag gms-no-boot (an app's own, to compare on a phone): no boot of theirs in this app's process. Google's own Play
          * services start their modules' boot work from BOOT_COMPLETED (ModuleInitializer: Nearby's mediums, presence and
@@ -1205,6 +1226,7 @@ public final class MicroG {
      * still read here, to tell what is theirs -- not their code.
      */
     static boolean remote() {
+        if (MgcAgent.active()) return false;
         Boolean settled = sRemote;
         return settled != null ? settled : settleRemote();
     }
@@ -1250,7 +1272,7 @@ public final class MicroG {
         Ipc.hostGone(GooglePackages.GMS);
     }
     private void runsHere() {
-        if (microg()) return;
+        if (MgcAgent.active() || microg()) return;
         info.applicationInfo.processName = Processes.own();
         Native.gmsApart(2);
         android.util.Log.i("MicroG", "Google Play services' application runs in this process, " + info.applicationInfo.processName + ", as its main one");
@@ -1265,6 +1287,7 @@ public final class MicroG {
         if (!mayBeGms(intent)) return false;
         // (The app's own binding of Google Play services' location API settles Google Location Accuracy: megler.LocationAccuracy.)
         LocationAccuracy.bound(from, intent.getAction());
+        if (MgcAgent.active()) return MgcAgent.bind(from, intent, conn);
         MicroG g = get(); Entry e = g == null ? null : g.find(intent, GooglePackages.GMS.equals(from.getPackageName()));
         if (e == null) {
             // a binding meant for Google Play services that none of its services takes: said, as the caller often says only that
@@ -1369,6 +1392,7 @@ public final class MicroG {
         try { return (String) Intent.class.getMethod("getIdentifier").invoke(i); } catch (Throwable t) { return null; }
     }
     public static boolean unbind(ServiceConnection conn) {
+        if (MgcAgent.active() && MgcAgent.unbind(conn)) return true;
         if (Ipc.unbind(conn)) return true;   // (bound in their own process, as bind does where they run there)
         // (Nothing is bound to GmsCore before it was read: Android System WebView's unbinding of its own service had Aurora
         // Store read it whole, 4.5 s on a Lumia 650.)
@@ -1426,6 +1450,7 @@ public final class MicroG {
     }
     public static ComponentName start(Context from, Intent intent) {
         if (!mayBeGms(intent)) return null;
+        if (MgcAgent.active()) return MgcAgent.start(from, intent);
         MicroG g = get(); Entry e = g == null ? null : g.find(intent, GooglePackages.GMS.equals(from.getPackageName()));
         if (e == null || icingRefused(intent, e.info.name)) return null;
         countStart(intent, e.info.name);
@@ -1459,6 +1484,7 @@ public final class MicroG {
     /* (Only a GmsCore read already can have services running: an app's own stops never read it. Fennec's stopSelf of its child
        service read GmsCore whole, 204 ms, issue #32.) */
     public static boolean stop(Intent intent) {
+        if (MgcAgent.active()) return MgcAgent.stop(intent);
         MicroG g = loaded(); Entry e = g == null ? null : g.find(intent, true);
         if (e == null) return false;
         if (remote()) { Ipc.stop(GooglePackages.GMS, theirs(intent)); return true; }
@@ -1477,6 +1503,7 @@ public final class MicroG {
     }
     /** Service.stopSelfResult for GmsCore's services: 1 when it stops, 0 when a later start keeps it, -1 when it is none of theirs running here. */
     public static int stopSelf(Service service, int id) {
+        if (MgcAgent.active()) return -1;
         MicroG g = loaded(); if (g == null) return -1;
         String name = null; Running found = null;
         synchronized (g.running) { for (Map.Entry<String, Running> x : g.running.entrySet()) if (x.getValue().service == service) { name = x.getKey(); found = x.getValue(); } }

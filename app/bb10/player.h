@@ -203,7 +203,7 @@ megler_storage_host player_storage_host(const char *package);
 /* A file on the phone by its place in the app's /sdcard ("Documents/list.txt"); false where the app has no such folder. */
 bool player_storage_name(const char *path, char *name, size_t cap);
 /* settings.c: Google Play services for the app (Google's own from the library, or microG's) and the services framework. */
-void player_services(const char *package, const char **gms, const char **gms_splits, const char **gsf);
+void player_services(const char *package, const char **gms, const char **gms_splits, const char **gsf, const char **backend);
 
 /* keyboard.c: the touch keyboard and the phone's asks (links, other apps), done on the main loop. */
 megler_keyboard_host player_keyboard_host(void);

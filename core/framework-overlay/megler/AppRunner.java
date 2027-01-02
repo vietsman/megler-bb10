@@ -1309,7 +1309,15 @@ public final class AppRunner {
         if (AccountPicker.start(from, i, request)) return;
         // An activity of Google Play services, which this app hosts (megler.MicroG.activity): it runs here, in GmsCore's class
         // scope and with its context, as GmsCore's services do -- its sign-in hands its screens objects of this process.
+        // With mgcagent, GmsCore's activities are the daemon's, not this app's process.
         final Manifest.Component hosted = MicroG.activity(i);
+        if (hosted != null && MgcAgent.active()) {
+            final Activity caller = from instanceof Activity ? (Activity) from : top();
+            if (MgcAgent.startActivity(from, i, request)) return;
+            android.util.Log.w("MgcAgent", "startActivity " + i + " -> Google Play services' " + hosted.name + ": mgcagent is not connected");
+            canceledResult(caller, request);
+            return;
+        }
         if (hosted != null) {
             final Activity caller = from instanceof Activity ? (Activity) from : top();
             // Its extras in GmsCore's class scope, as a Parcel between two processes makes them (megler.Processes.forLoader):

@@ -1619,6 +1619,7 @@ bool mg_run_start(const megler_run_config *config)
     g_config.package_version = config->package_version && config->package_version[0] ? mg_strdup(config->package_version) : NULL;
     g_config.gms_splits_dir = config->gms_apk_path && config->gms_splits_dir && config->gms_splits_dir[0] ? mg_strdup(config->gms_splits_dir) : NULL;
     g_config.gms_package = config->gms_package && config->gms_package[0] ? mg_strdup(config->gms_package) : NULL;
+    g_config.gms_backend = config->gms_backend && config->gms_backend[0] ? mg_strdup(config->gms_backend) : NULL;
     /*
      * A microG of another name (gms_package: MicroG RE) is microG's whatever its APK has: the shell hosts no other under another
      * name (megler_run_config.gms_package). MicroG RE 6.1.4 has no file under org/microg/, and its data went to Google's own
@@ -1627,11 +1628,13 @@ bool mg_run_start(const megler_run_config *config)
      */
     {
         const bool variant = g_config.gms_package && strcmp(g_config.gms_package, "com.google.android.gms") != 0;
-        g_services_microg = (config->gms_apk_path && (variant || services_are_microg(config->gms_apk_path))) ||
+        const bool mgcagent = g_config.gms_backend && !strcmp(g_config.gms_backend, "mgcagent");
+        g_services_microg = mgcagent || (config->gms_apk_path && (variant || services_are_microg(config->gms_apk_path))) ||
                             ((!strcmp(info.package, "com.google.android.gms") || (g_config.gms_package && !strcmp(info.package, g_config.gms_package))) &&
                              (info.microg_components || mg_apk_is_microg(config->apk_path)));
     }
     if (g_config.gms_package) mg_info("run: Google Play services go by %s in this app", g_config.gms_package);
+    if (g_config.gms_backend) mg_info("run: Google Play services backend: %s", g_config.gms_backend);
     if (g_services_microg) mg_info("run: Google Play services are microG's: their data is the shared folder's services/data-microg");
     g_config.gsf_apk_path = config->gsf_apk_path ? mg_strdup(config->gsf_apk_path) : NULL;
     /* Which OpenGL ES the app is to draw with, before anything of it is loaded (the string is the caller's: not kept). */
