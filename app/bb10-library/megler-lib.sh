@@ -49,6 +49,16 @@ fail() { echo "error: $*"; exit 1; }
 APPS=$M/apps
 apps_list() { "$P" --tool apps $M; }
 
+# Android's Settings where they are not in the library: the library's list has them all the same, as an app that is not installed (Library.cpp, reload), by the name, the version and the
+# picture this reads of the APK in the package. Once for each Megler ($1), or where they are missing.
+brought_told() {
+  s=app/native/platform-apps/AndroidSettings.apk
+  [ -f $s ] && [ ! -f $APKS/com.android.settings.apk ] || return
+  [ -z "$1" ] && [ -s $LIB/com.android.settings.json ] && [ -s $LIB/com.android.settings.png ] && return
+  "$P" --tool report $s > $LIB/com.android.settings.json.new && mv -f $LIB/com.android.settings.json.new $LIB/com.android.settings.json
+  "$P" --tool icon $s $LIB/com.android.settings.png
+}
+
 # A file into the import's folder: one that an app handed over (from-apps/) is Megler's already and is moved, which costs
 # nothing on the same volume; one that Megler brings (its package's google/, or bundled/) gets a second name there, which
 # costs nothing either, where a copy of Google Play services is 260 MB; any other is copied.
@@ -267,6 +277,7 @@ case $op in
     # (*.arsc: its resource table without the languages nobody asked for, kept beside it by core/src/drivers/mg_java.c.)
     rm -rf $APKS/$pkg.apk $APKS/$pkg.apk.splits $APKS/$pkg.apk.*.arsc $LIB/$pkg.json $LIB/$pkg.png $LIB/$pkg.home $LIB/$pkg.form $LIB/$pkg.background $APPS/$pkg.png \
       $M/aot/$pkg $M/aot/$pkg.wanted $M/aot/$pkg.framework $M/aot/$pkg.light $M/aot/$pkg.failed $STORAGE/put-data/$pkg $M/shared-files/$pkg
+    brought_told
     apps_list
     echo "done: remove $pkg"
     ;;
@@ -275,8 +286,10 @@ case $op in
     # (clear-data's ask is for an app that stays. This is the app's whole folder in the storage: its private data, its
     # own Android/data and Android/obb, its caches.)
     pkg=$1
+    # (Only a package's name: with none, or with a way out of the folder in it, this would be every app's data.)
+    case $pkg in ""|.*|*/*|*[!A-Za-z0-9._]*) fail "clear-data-now: not a package: $pkg" ;; esac
     echo "step: clear-data-now $pkg"
-    rm -rf $STORAGE/apps/$pkg $STORAGE/clear-data/$pkg $STORAGE/clear-cache/$pkg
+    rm -rf "$STORAGE/apps/$pkg" "$STORAGE/clear-data/$pkg" "$STORAGE/clear-cache/$pkg"
     echo "done: clear-data-now $pkg"
     ;;
   clear-data|clear-cache)
@@ -290,6 +303,37 @@ case $op in
     if [ $r = 3 ]; then rm -f $LIB/$1.home; fail "not-home $1"; fi
     [ $r = 0 ] || fail "launch $1"
     echo "done: launch $1"
+    ;;
+  push)
+    # The notifications of closed apps (src/ClosedApps.cpp): Megler Notifications put on the phone, where it is not there or is another Megler's, or taken off it. What the phone's
+    # installer refused is not tried again until there is another.
+    mkdir -p $M/push
+    have=$(ls -d /apps/megler.push.testDev_* 2>/dev/null | sed -n 1p)
+    if [ "$1" = off ]; then
+      [ -n "$have" ] && { echo "step: uninstall -"; "$P" --tool uninstall megler.push; }
+      rm -f $M/push/installed.txt $M/push/refused.txt $M/push/state.txt
+    else
+      new=$(cat app/native/megler-push.txt 2>/dev/null)
+      if [ -z "$have" ] || [ "$(cat $M/push/installed.txt 2>/dev/null)" != "$new" ]; then
+        [ "$(cat $M/push/refused.txt 2>/dev/null)" = "$new" ] && fail "Megler Notifications was refused by the phone's installer before"
+        echo "step: install Megler Notifications"
+        # (A copy that the installer may read: the package's own files are Megler's alone.)
+        cp app/native/megler-push.bar $M/push/megler-push.bar && chmod 644 $M/push/megler-push.bar || fail "no room for Megler Notifications"
+        "$P" --tool install $M/push/megler-push.bar > $M/push/install.txt 2>&1
+        rm -f $M/push/megler-push.bar
+        cat $M/push/install.txt
+        if ! grep -q 'result::success' $M/push/install.txt; then
+          grep 'result::' $M/push/install.txt | grep -q -v Errno && echo "$new" > $M/push/refused.txt
+          fail "Megler Notifications not installed: $(grep -E 'result|error|root' $M/push/install.txt | sed -n 1p)"
+        fi
+        echo "$new" > $M/push/installed.txt
+      fi
+    fi
+    echo "done: push $1"
+    ;;
+  push-open)
+    "$P" --tool launch megler.push || fail "launch megler.push"
+    echo "done: push-open -"
     ;;
   root-check)
     "$P" --tool root-check
@@ -393,8 +437,10 @@ case $op in
       once $here/google/MgcAgentGms.apk $M/services/mgcagent-gms.apk
       once $here/google/GoogleServicesFramework.apk $M/services/gsf.apk
       once $here/platform-apps/AndroidSettings.apk $APKS/com.android.settings.apk
+      brought_told anew
       cat app/native/version.txt > $M/services/once.txt
     fi
+    brought_told
     # (the phone's apps described for the others: a library of before wrote no activities.json and services.json)
     apps_list
     echo "done: bundled -"
@@ -445,7 +491,7 @@ case $op in
     # (A ZIP: GitHub takes no .tar with an issue. It is in Downloads once it is whole: one that was still being written was sent, cut off after its first eight files.)
     out=/accounts/1000/shared/downloads/megler-logs-$(date +%Y%m%d-%H%M%S)
     rm -f $M/.megler-logs.part
-    if "$P" --tool pack $M/.megler-logs.part $M logs library settings.ini 2>/dev/null; then out=$out.zip; else
+    if "$P" --tool pack $M/.megler-logs.part $M logs library settings.ini push/push.log push/push.prev.log push/state.txt 2>/dev/null; then out=$out.zip; else
       out=$out.tar
       (cd $M && tar -cf .megler-logs.part logs library settings.ini 2>/dev/null)
     fi

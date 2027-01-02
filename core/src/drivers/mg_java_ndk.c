@@ -1802,6 +1802,85 @@ static void ST_meglerTexDisplay(mg_jcall *c)
     c->ret.i = g && way && (way == 2 || mg_egl_pictures_shared()) ? g->which : -1;
 }
 
+/*
+ * A camera's pictures for an app that draws the texture itself, where the shell has memory that both the processor writes and OpenGL ES samples (megler_gfx_host.camera_picture): the picture is
+ * written there as the camera has it, NV12, and the app's external texture is made one of it. Turned into colour, put in the other order and sent up, one of 640 x 480 took a BlackBerry Leap
+ * 16 ms of the app's drawing thread and 5 more of the camera's. All three natives are called under the texture's lock for them (mCameraLock). The flag no-camera-pictures.
+ */
+typedef struct st_cam {
+    void *pool;
+    void *newest, *image;              /* not on the texture yet */
+    void *shown, *before;              /* the one the texture is of, and the one it was of, which may be being drawn still */
+} st_cam;
+
+/* meglerCameraPicture(long state, long camera, boolean view, boolean mirror) -> the state, made at the first; 0: not so, and the picture goes as a bitmap. */
+static void ST_meglerCameraPicture(mg_jcall *c)
+{
+    st_cam *s = (st_cam *)(mg_addr)c->args[0].j;
+    mg_jcamera *cam = (mg_jcamera *)(mg_addr)c->args[1].j;
+    const bool view = c->args[2].i != 0;
+    const i32 size = !cam ? 0 : view ? mg_jcamera_view_size(cam) : mg_jcamera_size(cam);
+    const int w = size >> 16, h = size & 0xffff;
+    void *pool = s ? s->pool : NULL, *picture, *image = NULL;
+    u8 *luma = NULL, *chroma = NULL;
+    int stride = 0;
+    c->ret.j = 0;
+    if (w <= 0 || h <= 0 || (w & 1) || (h & 1)) return;
+    picture = mg_java_gl_camera_picture(&pool, w, h, &luma, &chroma, &stride, &image);
+    if (!s && pool) s = (st_cam *)mg_alloc(sizeof(*s));
+    if (s) s->pool = pool;
+    c->ret.j = (i64)(mg_addr)s;
+    /* (None free just now: this one is left out, as where the one before is being shown still.) */
+    if (!picture) return;
+    if (!image || !mg_jcamera_nv12(cam, view, c->args[3].i != 0, luma, chroma, stride, w, h)) {
+        mg_java_gl_camera_picture_done(picture);
+        return;
+    }
+    mg_java_gl_camera_picture_done(s->newest);
+    s->newest = picture;
+    s->image = image;
+}
+
+/* meglerCameraLatch(long state, int tex, long gl): the newest is what the app's external texture shows; gl: meglerTexImage's state. */
+static void ST_meglerCameraLatch(mg_jcall *c)
+{
+    static volatile i32 said;
+    st_cam *s = (st_cam *)(mg_addr)c->args[0].j;
+    st_gl *g = (st_gl *)(mg_addr)c->args[2].j;
+    c->ret.z = false;
+    if (!s) return;
+    if (!s->newest) {
+        c->ret.z = s->shown != NULL;
+        return;
+    }
+    if (!mg_egl_external_image((u32)c->args[1].i, s->image)) return;
+    mg_java_gl_camera_picture_done(s->before);
+    s->before = s->shown;
+    s->shown = s->newest;
+    s->newest = s->image = NULL;
+    c->ret.z = true;
+    if (g && g->helper) {
+        mg_egl_external_forget(&g->helper, &g->image);
+        g->helper_w = g->helper_h = 0;
+        free(g->rgba);
+        g->rgba = NULL;
+        g->rgba_size = 0;
+    }
+    if (!mg_atomic_xchg(&said, 1)) mg_info("java: a camera's pictures are on the app's OpenGL ES texture as they lie in the memory (nothing converted, nothing sent up)");
+}
+
+/* meglerCameraGone(long state) */
+static void ST_meglerCameraGone(mg_jcall *c)
+{
+    st_cam *s = (st_cam *)(mg_addr)c->args[0].j;
+    if (!s) return;
+    mg_java_gl_camera_picture_done(s->newest);
+    mg_java_gl_camera_picture_done(s->shown);
+    mg_java_gl_camera_picture_done(s->before);
+    mg_java_gl_camera_pool_done(&s->pool);
+    free(s);
+}
+
 /* meglerTexPicture(long state, int tex, long image): a picture of the texture's reader is what the app's external texture shows. */
 static void ST_meglerTexPicture(mg_jcall *c)
 {
@@ -1912,6 +1991,9 @@ static const mg_jhle k_natives[] = {
     { "android/graphics/SurfaceTexture", "meglerTexGone", "(JZ)V", ST_meglerTexGone },
     { "android/graphics/SurfaceTexture", "meglerTexDisplay", "(J)I", ST_meglerTexDisplay },
     { "android/graphics/SurfaceTexture", "meglerTexPicture", "(JIJ)Z", ST_meglerTexPicture },
+    { "android/graphics/SurfaceTexture", "meglerCameraPicture", "(JJZZ)J", ST_meglerCameraPicture },
+    { "android/graphics/SurfaceTexture", "meglerCameraLatch", "(JIJ)Z", ST_meglerCameraLatch },
+    { "android/graphics/SurfaceTexture", "meglerCameraGone", "(J)V", ST_meglerCameraGone },
     { NULL, NULL, NULL, NULL },
 };
 

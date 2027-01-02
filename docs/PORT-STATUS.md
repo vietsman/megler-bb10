@@ -203,7 +203,7 @@ modes, browser and links defaults, data ZIPs.
 - WebView: Chromium's APK is not in the root yet (an app making one at start ends).
 - GL views of Java apps are read back and composed in software (~274 ms a frame at
   first); a Screen window per GL layer would avoid it.
-- Camera picture orientation unchecked (BB10 lists sizes upright); MediaCodec (video
+- Camera picture orientation: see 0.1.0.96 (BB10 lists sizes upright); MediaCodec (video
   decoding) has no host yet.
 - Start costs left: boot class path and ICU loaded and rewritten each start (~1.2 s);
   stop-the-world GC (no write watch on QNX); AndroidX recreating an activity for its
@@ -1381,7 +1381,7 @@ And this port's own:
 - **A place on the map** (`geo:`, `google.navigation:`) goes to BlackBerry's maps in the words of its own `bb::platform::LocationMapInvoker` and `RouteMapInvoker`, read out of the NDK's libbbplatform.so: the point with its name, the way there, or what is looked for (`phone_map` of
   `app/bb10/phonelinks.h`; `tools/phonelinks-test.c`, 815 checks). To be tried on the phone: whether the maps take it, and whether they still have maps to show. The log no longer has a letter's address, a number or a place that an app opened, which its reader has no business with.
 - **The letters of the phone's keys as their user has them, and Vietnamese** (issue 8): Screen tells an app what is printed on a key. Settings, Typing: A and Q, Z and W change places, or Y and Z (`input.c`, letter); Telex in fields of plain text (`app/bb10/telex.h`,
-  `tools/telex-test.c`, 4,288,343 checks). BlackBerry's own input method, which does both in its own apps, is another matter (branch imf).
+  `tools/telex-test.c`, 4,288,343 checks). BlackBerry's own input method, which does both in its own apps, is another matter (below: "The phone's own input method in the apps' text fields").
 - **A start reads less, and each app holds less**: the classes, the code and the answers that an app's start needs lie together and ready ("Cold starts", at the end).
 - **All logs are saved in a ZIP** (`app/bb10/zipout.c`, `megler-player --tool pack`; `tools/test-pack.py`): GitHub takes no .tar with an issue.
 - **A library's code run from its translation** goes on there over a call or a return through a register, by a table, where it was an exception each (`core/src/arm/mg_shadow.c`; `no-shadow-ways`, `shadow-stats`): 100 for a hundred calls of the test's, 4,900 and 4,300 before. DroidGuard's reads of
@@ -2370,3 +2370,233 @@ to the five app dirs on 976e (TextNow's is gone from the phone) and the 14 on c1
   with no font-family and with named families (slate-pro, roboto, georgia, arial, "Times New Roman"), framework TextViews with no
   typeface and android:fontFamily, bold/italic/light/medium faces, CJK/Arabic/emoji fallback, layouts against Slate Pro's vertical
   metrics, and the mount_host_fonts log line.
+## 0.1.0.88: Chrome whole and fast, an app's first frame seen as it is drawn, TikTok Lite's first video (2026-12-30, on a Leap)
+
+- **Chrome's pages in pieces on a Passport.** `--enable-low-end-device-mode`, which Megler gives Chromium on such phones, keeps
+  a page's tiles in 8 MB; 1440x1440 at four bytes a pixel is 8.3. What did not fit was never drawn. The core gives
+  `--force-gpu-mem-available-mb` by the screen now, four screens of it, 8 to 64 MB (`page_pictures_mb`). Seen on the Leap with
+  Chrome told of 2 and 4 MB: the same missing tiles as in a user's film. Not run on a Passport.
+- **OpenGL ES views have windows of the system's own** (`gl_window`, `app/bb10/gpu.c`; `own_window`, `core/src/drivers/mg_java_gl.c`).
+  Each frame was read back with glReadPixels before. Chrome 138, the same swipes: 1.2 to 1.6 frames a second before, 12 to 22
+  after; a swap 600 to 750 ms before, 3 ms after. The flag `no-gl-window` is the old way. The driver has
+  EGL_NV_post_sub_buffer for a window and not for a pbuffer; the extension is not told to apps.
+- **An app's first frame** was drawn and then waited for the graphics processor's window, which a thread below the main one's
+  priority makes. That thread has the waiter's priority meanwhile. In the log "startup: the first frame" is when it was drawn, "the
+  app's first frame is on the screen" when it could be seen. Play Store: 3.6, 6.7 and twice more than 10 s before; 4.2, 3.3, 3.5
+  and later 3.7 after, 9.8 at its first start after an hour.
+- **TikTok Lite's first video at 3 to 9 frames a second** was a setting of its server's: `force_first_video_soft_decode`. The app
+  keeps its settings as JSON in `files/keva/repo/KEY_REPO_COMMON_DIFF_MODE/KEY_CURRENT_LIBRA_CONFIG.sgv`. How a log shows it:
+  `libttffmpeg.so` has 20 to 40 % of "code the threads were stopped in", and there is neither "ByteVC1_dec" (its own decoder of
+  H.265, 25 to 30 frames a second) nor "the phone's H.264 decoder up". The app's profile gives the setting's name as another
+  (`core/src/drivers/mg_java_compat.c`). Its code is in the split `df_edit_filter`, not in the base APK.
+  Open: its films of H.265 have files of H.264 beside them, which the phone's decoder plays for next to nothing; where the app chooses
+  between the two is not found.
+- **A compile at its end** (97 % and more) went on beside an app in front for as long as it took; four seconds at most now.
+- *Measuring.* From 42 degrees of its battery the Leap's processor goes at half its speed and less. A shell loop of 60000 takes 5.6 s
+  at full speed. `slay -f megler-player` ends the library's compiles too: after four cut short an app is not compiled again
+  (`....classes.dex.megler-cuts` beside its code counts them).
+
+## 0.1.0.91: messages of closed apps, chats in the Hub, the location (2026-12-30, night)
+
+**Messages and chats** have their own page, [PUSH-BB10.md](PUSH-BB10.md). On the Leap with a test messenger (`core/tests/app/push`): from the start of the closed app to its entry in the Hub 1.6 to
+1.8 s, no page of it made; the entry has the app's name and icon, sounds and lights the phone up; pressed, it opens the app on that chat, started or not; the process that was started for the message ends 49 s
+later. A real message of Google's, for Reddit, came a second after the first sign-in. What the phone's own log says is the way to learn how the Hub works: `slog2info -b navigator` names why an
+invocation finds nobody ("expected 72, actual 1": a windowless program may ask for others of its kind alone), and `notification_service` why a notice is silent.
+
+- **Reading that log**: `slog2info | tail -900`, and only then grep. An entry pressed in the Hub is `bb.action.VIEW` of the entry's MIME type at an address `pim:…`; the account's target name is not used.
+- **Pictures for the Hub** are read by the phone's own program, which may not look into the shared folder. `/apps/<package>/public/native/icon.png` is every program's.
+- A service of the phone's is asked by `on -u 100:<the app's group>,1000,1001,1005,750` as the app itself would ask.
+
+**The location** (`app/bb10/location.c`, `wifi.c`; not tried on a phone, by its owner's wish):
+
+- BPS takes a request's period only with the request; errors (`GEOLOCATION_ERROR`) end one, and were not heard. The last known place is asked first. Until the first fix a place is asked each second.
+- `location_manager_get_status` says whether the location is on in the phone's settings.
+- A Wi-Fi scan can be asked for by an app with `access_wifi_public`: `msg::wifi_set_app_scan`, `dat:json:{"type":"active","channels":[1,6,11]}` (four channels at most) into
+  `/pps/services/wifi/restricted/control`, then `msg::wifi_get_scan_results`. From the table of commands in `wpa_pps`: each has a mask of the doors it is taken at, 1 `control`, 2 `limited`, 4 `restricted`.
+- In a phone's log to look for: `location: a fix after … s`, `location: no fix in … s: … satellites heard`, `wifi: scan … found … networks`, `wifi: the service takes no scan`.
+
+**TikTok Lite over Wi-Fi** has its H.265 addresses hidden, so that the phone's decoder is used: a quarter of a Leap's two processors instead of 1.2 of 2, videos 1.6 times as large (the median of 17).
+
+**The Settings of Android** are in the library's list where they are not installed; `library/android-settings.offered` was written on phones where they had not been put on the home screen.
+
+## 0.1.0.92: a thread with no context, the microphone, a WebView's frames (2026-12-31)
+
+**OpenGL ES with no context current** (`app/bb10/egl.c`, no_context_begin; `probe/nocontext.c`). libGLESv2 takes a context from libEGL's `_egl_tls`, and where the thread has none, `_egl_default_context`,
+whose tables of functions (from byte 24 on) are one of 188 entries, each `eglFaultHandler`. That asks `dladdr` who called and goes on to the display's function of that name, which is a null pointer as long as
+no context was ever made; the look itself reads through one too (`libEGL.so.1+0x6998`, address 0x64) where the display's tables are not there. The entries are a function that gives 0 now. The library is the same on a Leap and
+on a Passport with 10.3.3; a table of another make is left alone and the log says so. Telegram calls OpenGL ES so in its first seconds.
+
+**The microphone** (`app/bb10/mic.c`, `tools/test-mic.c`; `probe/miclook.c`, `probe/miccall.c` on the Leap, which look at the loudness alone):
+
+- Fragments of 21.3 ms at every rate. A read comes back when all that was asked for is there, so a read is one of them.
+- One stream at a time: another is refused, why 10, as long as the first is open.
+- As the app's sound becomes a call's (`audio_manager_set_handle_type`) one read is refused, and the stream goes on once it is made ready again. The phone's own way of a call then takes the noise of the
+  room away: a quiet room's average falls from 40-190 to 4-10 within a second.
+- The camera's viewfinder takes nothing from the microphone. `camera_start_viewfinder` gives 4100, CAMERA_EPOWERDOWN, to a program that is not in front of an unlocked phone's user.
+- Each recording's end says in the log how long and how loud it was, how much the app took and how much was lost: `audio: a recording ended after ...`.
+
+A user's words of WhatsApp on a Passport: in video calls one's own camera is not shown and one's voice not heard, the voice sounds like a robot's in the others' ears, voice notes are silent. The log that came with them
+has no call in it. The lumps and the losses above fit the robot's voice; the camera and the silent notes are open. Wanted: a log saved right after such a call, with WhatsApp still open.
+
+**Opus** (`core/src/opus`, `core/third_party/opus`: libopus 1.5.2's decoder; `mg_java_media.c`, KIND_OPUS). MediaCodec had none, and Telegram's player, ExoPlayer's, takes the system's for a voice message: it was
+silent. The wrapper is the one of megler-w10m, whose port had made its own within the same day; the two are one now. As Android's own decoder: 48 kHz whatever the head says, up to 8 channels, the head's gain, the first samples left
+out, 80 ms after a seek decoded and not given; a broken packet is concealed. MediaPlayer plays Opus in Ogg, WebM and MP4 by it. The steps codec-opus, opus-decoded, opus-found and opus-played, and the group opus.
+
+**The keyboard and FLAG_ALT_FOCUSABLE_IM** (`megler.ViewRoot`, typedTo). Who is typed to is looked at as each traversal is done, not as the focus comes alone. The step typed-without-flag.
+
+**Kodi 21.3**, six things one behind the other. The first three: `HOME` was set for apps, which Android does not do; QNX sends SIGFPE for an instruction of NEON's that the processor has not, where Linux sends SIGILL
+(`mg_host_posix.c`, on_signal), which is how OpenSSL finds out what there is; and a SurfaceView was drawn for the first OpenGL surface made on it alone, while its place is said as it is drawn and forgotten
+with its last surface, so that the second surface's window was never put on the screen (`SurfaceView.meglerSetGL`; the step surface-anew). What an app has drawn into a window can be looked at from
+outside: `/dev/screen/<pid>/win-<n>/win-<n>-<k>.bmp`, and the file `win-<n>` beside it says where the window is and whether it is seen.
+
+- *A touch before the app's first frame* was kept and given to it, and ended it (`mg_java.c`, java_touch).
+- *Threads that wait on a pipe as the process is copied* were never woken again: a fork moves the pipes into memory the copies share (`mg_libc_io.c`, mg_fd_fork_pipes). That is the shared core's, for every
+  app that makes a copy of itself, a `Runtime.exec` too. The guest's t_fork_waits.
+- *A listener of the display* heard of the turn that its own activity's manifest had asked for, which on Android is over by then (`DisplayManager.meglerTurnFor`). Of seven starts four ended so.
+
+Open: an app that is sent behind another while it starts is turned all the same; Android turns the screen for nobody it does not show.
+
+**The navigator's queue of starts** (found with Kodi's hung main thread): it waits six seconds for a post by the app it brings back from its card, and without one it writes "failed to re-post. Restore cancelled" and
+starts nothing more, no app of anybody's and none by a timer, until another card is opened. The player's own loop posts its window at `NAVIGATOR_WINDOW_ACTIVE` and at the cover's exit now (`player_window_again`).
+What a thread of an app waits for can be looked at with `probe/stackof <pid> <tid> 1 0 64 apps/org`: the words of its stack that point into the app's libraries.
+
+**A WebView's frames** (pull request 11, vietsman's; `gpu.c`, page_alone): a frame of the views' in which a page's place alone was let through is not shown where the window has it already. What the
+window has is kept for each page (`gpage.clear`), since what the new frame draws does not say what the last one left on the screen.
+
+**Telegram's round video messages** ended it at once: its view of the camera overrides `invalidate()` and looks there at what its constructor makes later, and `TextureView.setOpaque()`, called in that
+constructor, called it (`TextureView.java`; the data app's textureview-looks). Then there was no picture: the Leap's front camera takes every property of `CAMERA_VFMODE_VIDEO_SNAPSHOT` and refuses to start
+with EINVAL, and starts with `CAMERA_VFMODE_VIDEO` (`camera.c`, c_start). And each frame was read back: glReadPixels of 720 x 720 is 100 to 150 ms on the Adreno 225. An OpenGL ES frame for a TextureView
+or an encoder is drawn on a Screen pixmap now and read from its memory after glFinish, 3.3 ms and 5.7 for the copy (`gl_memory`, `probe/pixmapsurf.c`; the flag no-gl-memory). EGL10's swap for a
+TextureView (`MeglerEGL.swapTexture`, the way Telegram's camera view goes) read its frame back in Java by itself, and takes it from there since `EGLNative.memoryFrame`; the encoder's went by `read_back`.
+The flag is looked for in the app's own flags folder, not in the shared one. An EGLImage of such a pixmap was refused by the driver, so a copy there still is. The test app megler.test.note does what Telegram's InstantCameraView does and says how each step went.
+
+**Layers** (`Canvas.saveLayer`) in the middle of a frame cost 13 to 15 ms each: a tiled graphics processor stores the picture and loads it again. `probe/layercost.c` has the eight ways that were measured; made
+before the picture, each in a texture of its own size and with no stencil, they are 0.6 ms (720 x 96) to 4 ms (720 x 800). So `gpu.c` writes OpenGL's calls down in a list for the picture and one for each open
+layer (rec_*): a layer's is done at its restore, the picture's in one pass at the present. What makes, fills, reads or deletes a texture is done at once, and has all the lists done first where one still draws
+from that texture. **A list that is done in part begins its rest with the state said again (st_again)**: a layer's list may be done before that rest is and leaves another state; without it a path was drawn
+through a layer's scissor, which one scene in 160 of `tools/test-gpu.py` found, and which looked like a fault of Mesa's for a while. On the Leap (megler.test.layers): eight layers 15 frames a second before, 50 to
+56 now; of the whole screen 11 and 19; without layers 58 to 60. The view of the camera in megler.test.note: 6 frames a second before, 12 to 15 now, 24 to 33 ms a swap for 150. The flag gfx-gpu-inline leaves the lists out.
+
+**Telegram's clock stood still while it recorded** (the owner, on the Leap): the glow round its voice panel is a RuntimeShader, 720 x 155 pixels with another time in each frame, and the core worked it out on
+the main thread, which did not answer for 10 s at a time beside the camera. `megler_gfx_host.shader_program` hands the program to the shell and `gpu.c` (agsl_make, agsl_draw) has the graphics processor run
+it: the glow of megler.test.note has 50 frames a second and the main thread's clock is 33 to 50 ms late at the most. A program with inputs (`shader.eval()`) is the core's still. Telegram records by Camera2, whose
+way is another than the first camera's: its stream is 576 x 1024 on a phone of two cores now where the app samples the picture itself. What is left: the camera's view has 11 to 13 frames a second, one
+thread's 29 ms for the picture's texture, 7 for the drawing and 53 for the frame's end, where it waits for the graphics processor, which draws the app's screen meanwhile. That the view was there and not there was not
+seen in megler.test.note (colours in the camera's place, a point of the screen looked at in each frame).
+
+
+## 0.1.0.93: vietsman's pull requests 11 to 14 (2026-12-31)
+
+**The library** (12): new pages and BlackBerry's own glyphs; Uninstall asks whether the app's data is to stay, and `clear-data-now` takes it away at once -- by a package's name alone, for with none it would be every
+app's. Unpack ZIP to SD Card is on the first page now and keeps its folders under the name `sdcard`: what was unpacked from an app's page before is not in that list.
+
+**Keys** (13, 14): in a field of numbers the keys type what is printed on them for Alt, on a phone that has such keys (`number_keys`), and the sign in the corner is the phone's own picture, read once by the root
+helper as there is first one to show.
+
+**A WebView's pages rasterized by the graphics processor** (11, second part): on, where the phone's OpenGL ES is 2 (the flag no-webview-gpu-raster: by the processor). Three faults stood in the way, found on a Leap by a page's picture against the processor's, pixel by pixel:
+- The driver of an Adreno 225 reads a wrong element of a uniform array indexed by a loop's counter in a fragment shader: noise in every Gaussian of Skia's. Such loops are written out (`mg_egl.c`, `w_loops_source`; the flag no-shader-loops leaves them).
+- The driver cuts a scissor box to the size of the framebuffer drawn to before until it knows the new one's: filters, inset shadows and backdrops lost most of their picture, a backdrop's blur in pages the processor rasterizes too (`probe/scissor.c`; `box_again`, the flag no-scissor-again; `fb_bind` in `app/bb10/gpu.c`).
+- Every program was compiled at each start (33 ms each, 50 for a page of effects: 2.2 s): they are kept in the app's data (`gl-programs/programs.bin`, `probe/progbin.c`; the flag no-program-cache), 46 ms at the second start. This is for every app's OpenGL ES.
+
+Frames in 5 s on a Leap by turns, the graphics processor's and the processor's: a page repainted each frame 54 to 88 against 17 to 25; a long page scrolled 189 to 227 against 189 to 204, for a fifth less of the processor's time; a page of effects scrolled 71 to 106 against 70 to 88. About 10 MB of memory more. A first paint of many effects may still hold the render thread for half a second.
+
+**A frame that draws what the last one shown drew is not shown** (11, third part, made anew): `g_sig`, one number of all of its calls. To be in it, a thing must be known by more than its address: a bitmap has a
+number and a version, a shader `player_shader_number`; what is not known so makes the frame a vague one, which is shown.
+
+## The phone's own input method in the apps' text fields (2026-12-31, 0.1.0.94)
+
+BlackBerry's apps have their fields served by the phone's input method: words suggested and corrected, capitals at the start of a sentence, Sym, a Passport's row, Chinese and Japanese, whatever languages its user has. Since 0.1.0.94 the
+text fields of Java apps have it too on phones without keys of their own (a Leap, a Z10, a Z30, a Z3). On phones with keys, and where the user has Megler's own Vietnamese typing (Settings, Typing, or a phone in Vietnamese), whose place it would take,
+keys are typed by `keyboard.c` as before. Empty files in `misc/megler/flags`: `input-method` asks for it on any phone, `no-input-method` leaves it out.
+
+- **How it goes.** Screen's keyboard events come as before; `app/bb10/method.c` gives them to the method (`ictrl_dispatch_event`), which calls back with what the field is to do and asks what is round the cursor. A key it has no use for comes back and is typed. What
+  the library expects is in `app/bb10/imf.h`, with where each number is from: the NDK has none of it.
+- **The core's half** (`megler.h`, megler_text_edit, megler_text_state_read, megler_text_watch; `core/src/drivers/mg_java_text.c`; `megler/TextState.java`, `megler/InputMethods.java`). Edits go in the keyboard's queue, in one order with everything else it
+  sends. After each thing of the queue the framework says what the field holds round its cursor, with that thing's number, so a question waits for what was sent before it and never reads an older text. An edit for a field that is no longer edited is dropped. Places are
+  counted in whole characters on the method's side and in UTF-16 on Android's.
+- **A thread of its own** asks the library, for its service has been seen not to answer, for good. When it has stood for 2.5 s, or no key came back for as long, what waited is typed as it came and the app goes on without the method. An app that is slow to
+  answer does not count as that.
+- **What the service itself does** was asked on a Leap by a program without a window (`probe/imfprobe.c`): "helo wrld. it", key by key, came out as "Hello world. It"; "teh " as "The ", and a Backspace after it brought back "Teh" to go on with; Enter finishes the word and comes
+  back. Its calls come after `ictrl_dispatch_event` has returned, each key comes back as it is let go of, and each session has a number of its own, so what is late of an old field is known for that.
+- **Whose fields**: text, e-mail and web addresses. Passwords, PINs, numbers, telephones, dates and fields that take no text (terminals) are typed as before. Where a field wants no suggestions the method is told so. Nothing of a text goes in the log.
+- **Not used while the method has the field**: Megler's own Telex and its sign of Shift and Alt; the method has both.
+
+Tried on a PC: `tools/test-method.sh` (a stand-in for the library that composes, corrects, sends keys back, refuses and hangs), `mg_java_tests` in the demos app's fields (composing, an emoji as one character, a word gone back to, a field whose app sets its text back after
+each letter).
+
+Seen on a Leap (2026-12-31, WV Bench with a page of fields, and the demos app's screen "typing"): suggestions over BlackBerry's keyboard and on its space bar, one flicked up into the field, "helo wrld" and "teh" corrected, a Backspace after a corrected word,
+capitals where the field asks for them, Next, a new line in a text area, Search in a search box, a password typed without the method, a field whose app sets its text back after each letter. A word not finished as the app was put away was lost to the next letter
+typed; it stays now (`InputMethods.ask`).
+
+To be looked at on a Passport, a Classic or a Q10: the row, Shift, Alt and Sym (`method.c` has a session of Screen's for text made there, keys_session, which only such a phone can show to be right).
+
+## 0.1.0.95: vietsman's pull requests 15 to 19, and the logs of 2026-12-31 and 2027-01-01
+
+**The framework by Android's rules** (16; 65 files): Back, permissions, pickers, providers, services, preferences. Read line by line beside Android's own ways; what was mended or left out is in the two commits "Pull request 16 mended". Three tests went red over it, one for a real
+fault (an array for another process was a clone of the sender's class), two for holding on to what Android does not do.
+
+**Camera and recorder** (17), **Skia's dashed circles** (19: an `atan` of two numbers ends the compiler of an Adreno 225; for the phone's own OpenGL ES alone, the flag no-skia-dash-fix), **WV Bench's probes** (15).
+
+**The WebView's EGL made ahead** (18). The other half of that pull request, the whole of a period for its process's threads, is there with the flag `webview-budgets` alone: on a Classic a touch waited less with it, on a Leap more (the handler done after 45, 55 and 63 ms on average
+with it, after 32, 37 and 44 without, 32 touches a run on WV Bench's animated page, `wvbench-touch`).
+
+**Mobile Legends was black** (issue 10): a class loader of an app's process that is not its first answered findLibrary with a path for any name; the game asks for libMonoPosixHelper.so to tell its kind of build, and did not load its code. Under qemu, without a network, it loads
+liblogic.so now and draws.
+
+**WhatsApp, "Couldn't link device"**: its server's stream error 516 after the phone has signed. Not for want of the phone's key attestation or of Play Integrity's word: WhatsApp 2.26.49.97 and 2.27.1.71 send the same answer, those two parts of it empty here, and the newer one was linked on a
+Leap so (2027-01-01). In the logs at hand 2.26.49.97 was linked on 2026-12-28 and refused for three users from 2026-12-30 on, 2.27.1.71 was linked each time; whether the server goes by the version is not proven. The log says the server's answer by its number: `on-xmpp-recv type=245` refused, 244 taken.
+
+**A Passport with the flag webview-gpu**: the window's context is of OpenGL ES 3 there, as ANGLE takes the display for (issue 8).
+
+Open: Play Games asks for newer Google Play services than the 26.41.31 in the package; YouTube's "There was a problem while playing" on a Z10 (the log was of a start alone).
+
+## 0.1.0.96: how a camera's pictures lie (2027-01-01, on a Leap by numbers)
+
+**A phone's camera gave its pictures upright and said they were to be turned.** BlackBerry's camera service makes up for how a camera is mounted (90 degrees at the back of a Leap or a Z10, 270 at the front): a viewfinder no turn is asked of gives pictures that are upright, 720x1280
+(`camera_api.h`, camera_get_native_orientation, its first scenario). `camera.c` told the core the mounting all the same, and an Android app turns by it. `probe/camturn.c` measures it without keeping a picture: with the turn 90 the front camera's picture is the other one turned by 90 (likeness
+1.00 of grids of mean lights), 512x288 in place of 288x512. Now the service is asked for the turn back (360 less the mounting) and sizes are told the other way round, so that pictures lie as the sensor has them, as megler.h and Android want. The service takes its sizes upright whatever the turn,
+and the size has to be set before the turn. megler.test.camera's step "parameters" failed on the Leap for the upright sizes and passes. Square phones have their cameras mounted upright: nothing changes there. What an app's picture looks like now has not been looked at on a screen yet.
+
+**Photos.** A photo's file lies as the sensor has it and says its turn itself (Exif 6 and 8). Its settings were refused as a whole for a turn of 0 among them (error 22), and the core made a photo of a viewfinder picture in its place. The sizes it lists are not all kept: with 1200x1600 taken the front
+camera's file is 1536x864 all the same.
+
+**WhatsApp's own picture in a video call** was 16:9 too wide on a Lumia 650 (megler-w10m 58e5548b2, in the shared framework): an app that draws the camera's SurfaceTexture itself is to find the turn in getTransformMatrix. On a square phone there is no turn.
+
+**A service is bound from the moment bindService returns** (megler-w10m cdb180d67): IT Home closed ten seconds after its start.
+
+**A camera that an app draws itself, and a TextureView's OpenGL ES frames, without copies.** Messenger's own camera came to a Leap's screen 1 to 3 times a second (1280x720 by Camera2, two compiles beside it). Each picture was turned into colour by the processor, its bytes put in another
+order and sent up; and what the app drew for its TextureView was waited for, copied out, turned round and sent up again. Now the picture is written in NV12 into a buffer of Screen's that OpenGL ES samples as it lies (`megler_gfx_host.camera_picture`, video.c's buffers), and the frame is
+drawn by the views from the pixmap it is in (`gl_memory_show`, three of them in turn). The frame is flushed and not waited for. megler.test.note on the Leap, its second interface, 1280x720 asked at 30 a second:
+
+| | before | now |
+|---|---|---|
+| beside a film being encoded and a shader that fills the graphics processor | 46 frames in 5.1 s; 34 ms for the camera's picture, 73 the swap | 99 in 5.0 s; 2.6 and 48 |
+| alone (a file `plain` in the app's folder) | | 447 in 15.0 s, 444 shown; 0.6 and 11 |
+
+The first interface, 640x480 at 15 a second: 225 and 226 in 15 s. One run of it, the first after the app was installed, had 64; three others did not, and why is not known. The flags `no-camera-pictures`, `no-gl-memory-show`, `gl-memory-finish`. The log says every 10 s what a frame took.
+
+**A compile beside the app that is opened after it.** With Megler on the screen a compile was begun "beside" whatever app still held the lock of the one in front, and never gave way to that app again: Messenger's own, 324 s long on the Leap, stood still for 5 s while Messenger was used. Megler
+has a lock of its own while it is on the screen (`aot/library-front.lock`), and the app's counts again as soon as it has not. Seen on the Leap: both compiles ended as an app came to the front.
+
+**Messenger ended after a photo was sent: an instruction of ARMv8's.** `libtorchmerged.so` (XNNPACK) at VCVTN.S32.F32. It chooses its assembly by the processor's number in /proc/cpuinfo, and Megler said 0x41/0xd03, a Cortex-A53, on every ARM32 phone that divides; XNNPACK's for that part
+is ARMv8's. The owner sent a photo with the mend, and Messenger went on (the Leap, 2027-01-01, 20:05). The file has the processor's own number now (`mg_cpu_arm_id`: QNX's system page). Windows and iOS say 0 still, which is as before: a Lumia 650's Cortex-A7 has the same fault waiting.
+
+**A photo stood upright.** In Messenger's editor the main thread stood for some 6 s behind a lock of a background thread that waited itself, files took 5 s to open, and one thread drew a bitmap of 3072x1728 by the stand-in's way for any matrix, 4.7 s of a processor. A quarter turn works out each row
+and column once now, in squares of 32 (`draw_quarter`), and the smooth way (smooth.c) hands it over where every pixel falls on one of the source's. megler.test.note (files `plain` and `photo`): the JPEG file of 3072x1728 stood upright in 390 ms, 1551 to 1695 before. What the others waited for in
+Messenger did not come about in that test, with the old drawing either (an AsyncTask handed over in 21 ms at the most).
+
+**Open: the storage stands still.** Messenger's next run had nothing of the 6 s in the editor (0.9 s at the most), and its main thread stood for 9 s as the camera's page opened, in calls for files: in those 20 s 147 files were opened in 72 s all in all, half of them over 131 ms, and 47 renamed or
+removed in 71 s, with the process at a quarter of the two processors. Nothing was being compiled.
+
+**Why: a name of more than 27 characters.** QNX's file system (qnx6) keeps such a name in a block of its own (4 KB), in one file of them for the whole partition, and looks for a free block there by reading that file on. Where a file with an
+old long name has gone, its block is the next to be given; the long name after it makes the file system go through every block behind it. The Leap has some 13,000 of them: **an empty file with a long name took 7.4 s, 5,887 reads of 8 KB, 47 MB**, with
+nothing of Megler's involved (`probe/newfile.c`; 2 to 11 ms else), and while that goes on nothing on the phone is made or renamed, and much is not opened. In Messenger's start it is one call of one thread, a rename or the making of a file, once or twice,
+4 to 10 s each; seen in about half of its cold starts.
+
+- How it was found: `probe/fsstall.c` (what waits, and the file system's own counts), `probe/whowaits.c` (each process' threads that wait, for what page or for whose answer, and the message itself that was sent: pidin stands still too), `probe/longname.c`
+  (the steps that bring a search about), `probe/longnames.c` (who has the long names: 5,519 in the apps' packages, 4,262 in the apps' data, 2,737 in Megler's shared folder, 1,137 in /var).
+- Not the cause, each measured: pages of libstartup.so (34.6 MB of code, met for the first time) read here and there -- they wait as everything does; free inodes; statvfs (1 ms, `probe/freespace.c`); the processor's queue (an open at priority 40 waited as long).
+- Tried and left out: libstartup.so brought into memory in turn beside its load. 2.5 to 10 s for its 34.6 MB, the searches as before, and the libraries after it came no sooner (four pairs of starts, some of them not complete).
+- Tried: the free blocks early in that file taken for good by small files. A search came in 2 of 6 starts after it; apps go on removing files with old long names, and each opens the next one.
+- What would end it for Megler's apps: no long name made on the disk. The files' names go through some fifteen functions of `mg_host_posix.c`; a name of more than 27 characters would be kept there by a short one, with a list of which is which for the folders' listings. Not
+  done: it changes how every app's files lie on the phone.

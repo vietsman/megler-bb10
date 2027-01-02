@@ -100,6 +100,30 @@ static int app_a(int go)
 static int app_b_in_front(int go) { player_in_front("b", true); say('f'); wait_for(go); player_in_front("b", false); say('g'); wait_for(go); return 0; }
 static int app_a_in_front(int go) { player_in_front("a", true); say('f'); wait_for(go); player_in_front("a", false); return 0; }
 
+/* Megler itself on the screen, until it is told (Compile.cpp's frontLock). */
+static int library_in_front(int go)
+{
+    struct flock l;
+    const int fd = open(AOT_FOLDER "/library-front.lock", O_RDWR | O_CREAT, 0664);
+    memset(&l, 0, sizeof(l));
+    l.l_type = F_WRLCK;
+    l.l_whence = SEEK_SET;
+    if (fd < 0 || fcntl(fd, F_SETLK, &l) != 0) return 4;
+    say('f');
+    wait_for(go);
+    return 0;
+}
+
+/* Says the app that is in front, '-' where none is; and once more when it is told. */
+static int who_is_in_front(int go)
+{
+    char name[64];
+    say(player_other_in_front(NULL, name, sizeof(name)) ? name[0] : '-');
+    wait_for(go);
+    say(player_other_in_front(NULL, name, sizeof(name)) && !player_other_in_front("b", name, sizeof(name)) ? name[0] : '-');
+    return 0;
+}
+
 static volatile sig_atomic_t g_left;
 static void leave(int s) { (void)s; g_left = 1; }
 /* A compile of "a": says 'n' where it may not begin; writes half, says 'h', and once told rests, says 'r' or 'e'; writes all and says what became of it. */
@@ -207,6 +231,23 @@ int main(void)
     told(&a);
     over(&a);
     CHECK(player_code_put("a") && is("a" CODE, "new") && !player_code_put("a"));
+
+    puts("an app that holds its lock still while Megler is on the screen: not in the way then, and in the way once Megler is not");
+    clean();
+    a = begin(library_in_front);
+    CHECK(heard(&a) == 'f');
+    b = begin(app_b_in_front);
+    CHECK(heard(&b) == 'f');
+    c = begin(who_is_in_front);
+    CHECK(heard(&c) == '-');
+    told(&a);
+    CHECK(over(&a) == 0);
+    told(&c);
+    CHECK(heard(&c) == 'b' && over(&c) == 0);
+    told(&b);
+    CHECK(heard(&b) == 'g');
+    told(&b);
+    over(&b);
 
     puts("another app in front: the compile stands still, and goes on");
     clean();

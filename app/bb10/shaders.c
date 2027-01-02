@@ -21,7 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { G_LINEAR, G_RADIAL, G_SWEEP, G_BITMAP };
+enum { G_LINEAR, G_RADIAL, G_SWEEP, G_BITMAP, G_PROGRAM };
 
 typedef struct gradient {
     mg_gfx_standin_shader base;        /* first: the stand-in reads it */
@@ -30,13 +30,27 @@ typedef struct gradient {
     double inv[6];                     /* the drawing's coordinates to the shader's (identity at first) */
     uint32_t table[256];               /* premultiplied colours over 0..1 */
     unsigned serial;                   /* this gradient's number of its own (gpu.c keeps its table by it) */
+    unsigned placed;                   /* and one for each matrix it has been given (player_shader_number) */
     /* A bitmap's: its pixels as they were when the shader was made, w x h, premultiplied B, G, R, A, and which bitmap's they are. */
     uint32_t *px;
     int w, h;
     uint32_t id, version;
+    /* A program's: which of gpu.c's, its uniforms' values, and the core's own way to its colours. */
+    int number;
+    float *values;
+    void (*pixels)(void *data, uint32_t *out, int count, const float *m);
+    void (*done)(void *data);
+    void *data;
 } gradient;
 
 static megler_gfx_host g_base;
+
+/* Each shader's number, and another as its matrix is given: never the same twice, which its address may be. */
+static unsigned next_serial(void)
+{
+    static unsigned serials;
+    return __sync_add_and_fetch(&serials, 1);
+}
 
 static uint32_t premul(uint32_t c)
 {
@@ -144,10 +158,22 @@ static void bitmap_span(const gradient *g, double u, double v, double du, double
     }
 }
 
+/* A row of a program's colours, by the core. */
+static void program_span(const gradient *g, double u, double v, double du, double dv, int n, uint32_t *out)
+{
+    const float m[6] = { (float)du, 0, (float)(u - du / 2), (float)dv, 0, (float)(v - dv / 2) };
+    g->pixels(g->data, out, n, m);
+}
+
 static uint32_t at(const mg_gfx_standin_shader *self, double x, double y)
 {
     const gradient *g = (const gradient *)self;
     double u = g->inv[0] * x + g->inv[1] * y + g->inv[2], v = g->inv[3] * x + g->inv[4] * y + g->inv[5], t;
+    if (g->kind == G_PROGRAM) {
+        uint32_t one = 0;
+        program_span(g, u, v, 0, 0, 1, &one);
+        return one;
+    }
     if (g->kind == G_BITMAP) {
         uint32_t one;
         bitmap_span(g, u, v, 0, 0, 1, &one);
@@ -188,6 +214,10 @@ static void span(const mg_gfx_standin_shader *self, double x, double y, double d
     double u = g->inv[0] * x + g->inv[1] * y + g->inv[2], v = g->inv[3] * x + g->inv[4] * y + g->inv[5];
     double du = g->inv[0] * dx + g->inv[1] * dy, dv = g->inv[3] * dx + g->inv[4] * dy;
     int i;
+    if (g->kind == G_PROGRAM) {
+        program_span(g, u, v, du, dv, n, out);
+        return;
+    }
     if (g->kind == G_BITMAP) {
         bitmap_span(g, u, v, du, dv, n, out);
         return;
@@ -241,10 +271,9 @@ static gradient *gradient_new(int kind, double a, double b, double c, double d, 
     if (count < 1 || !colors) return NULL;
     g = (gradient *)calloc(1, sizeof(*g));
     if (!g) return NULL;
-    static unsigned serials;
     g->kind = kind;
     g->tile = tile;
-    g->serial = __sync_add_and_fetch(&serials, 1);
+    g->serial = next_serial();
     g->a = a;
     g->b = b;
     g->c = c;
@@ -299,6 +328,7 @@ static MEGLER_CB void *s_bitmap(void *user, const megler_gfx_image *image, int t
     for (y = 0; y < image->height; y++)
         memcpy(g->px + (size_t)y * (size_t)image->width, (const uint8_t *)image->pixels + (size_t)y * (size_t)image->stride, (size_t)image->width * 4);
     g->kind = G_BITMAP;
+    g->serial = next_serial();
     g->tile = tile;
     g->w = image->width;
     g->h = image->height;
@@ -306,6 +336,33 @@ static MEGLER_CB void *s_bitmap(void *user, const megler_gfx_image *image, int t
     g->version = image->version;
     g->inv[0] = g->inv[4] = 1;
     g->base.color = g->px[0];
+    g->base.at = at;
+    g->base.span = span;
+    return g;
+}
+
+void *player_shader_program_new(const megler_gfx_program *p, int number)
+{
+    gradient *g = (gradient *)calloc(1, sizeof(*g));
+    size_t n = 0, k = 0;
+    int i;
+    for (i = 0; i < p->count; i++) n += (size_t)p->uniforms[i].rows * (size_t)p->uniforms[i].columns * (size_t)(p->uniforms[i].count ? p->uniforms[i].count : 1);
+    if (!g || !(g->values = (float *)malloc((n ? n : 1) * sizeof(float)))) {
+        free(g);
+        return NULL;
+    }
+    for (i = 0; i < p->count; i++) {
+        const size_t of = (size_t)p->uniforms[i].rows * (size_t)p->uniforms[i].columns * (size_t)(p->uniforms[i].count ? p->uniforms[i].count : 1);
+        memcpy(g->values + k, p->uniforms[i].values, of * sizeof(float));
+        k += of;
+    }
+    g->kind = G_PROGRAM;
+    g->serial = next_serial();
+    g->number = number;
+    g->pixels = p->pixels;
+    g->done = p->done;
+    g->data = p->data;
+    g->inv[0] = g->inv[4] = 1;
     g->base.at = at;
     g->base.span = span;
     return g;
@@ -322,6 +379,7 @@ static MEGLER_CB void s_matrix(void *user, void *shader, const float *m)
         if (g_base.shader_matrix) g_base.shader_matrix(user, shader, m);
         return;
     }
+    g->placed = next_serial();
     memset(g->inv, 0, sizeof(g->inv));
     g->inv[0] = g->inv[4] = 1;
     if (m) {
@@ -341,6 +399,8 @@ static MEGLER_CB void s_matrix(void *user, void *shader, const float *m)
 static MEGLER_CB void s_free(void *user, void *shader)
 {
     if (ours(shader)) {
+        if (((gradient *)shader)->done) ((gradient *)shader)->done(((gradient *)shader)->data);
+        free(((gradient *)shader)->values);
         free(((gradient *)shader)->px);
         free(shader);
     } else if (g_base.shader_free) g_base.shader_free(user, shader);
@@ -352,6 +412,7 @@ const char *player_shader_kind(const void *shader)
     static __thread char said[96];
     const gradient *g = (const gradient *)shader;
     if (!ours(shader)) return "the stand-in's";
+    if (g->kind == G_PROGRAM) return "program";
     if (g->kind == G_BITMAP) {
         snprintf(said, sizeof(said), "bitmap %dx%d tile %d", g->w, g->h, g->tile);
         return said;
@@ -365,13 +426,29 @@ const char *player_shader_kind(const void *shader)
 bool player_shader_gradient(const void *shader, player_gradient *out)
 {
     const gradient *g = (const gradient *)shader;
-    if (!ours(shader) || g->kind == G_BITMAP) return false;
+    if (!ours(shader) || g->kind == G_BITMAP || g->kind == G_PROGRAM) return false;
     out->kind = g->kind == G_LINEAR ? PLAYER_GRADIENT_LINEAR : g->kind == G_RADIAL ? PLAYER_GRADIENT_RADIAL : PLAYER_GRADIENT_SWEEP;
     out->tile = g->tile;
     out->a = g->a, out->b = g->b, out->c = g->c, out->d = g->d;
     memcpy(out->inv, g->inv, sizeof(out->inv));
     out->table = g->table;
     out->serial = g->serial;
+    return true;
+}
+
+uint64_t player_shader_number(const void *shader)
+{
+    const gradient *g = (const gradient *)shader;
+    return ours(shader) ? (uint64_t)g->serial << 32 | g->placed : 0;
+}
+
+bool player_shader_program(const void *shader, player_program *out)
+{
+    const gradient *g = (const gradient *)shader;
+    if (!ours(shader) || g->kind != G_PROGRAM) return false;
+    out->number = g->number;
+    memcpy(out->inv, g->inv, sizeof(out->inv));
+    out->values = g->values;
     return true;
 }
 

@@ -54,7 +54,13 @@
     /** A new id of the same kind, for a surface that is not a texture's (a SurfaceView's, MediaCodec's pictures shown in it). */
     public static int meglerNewGpuId() { return sMeglerGpuIds.incrementAndGet(); }
     /** A frame of `id`, w x h, is the shell's now (core/src/drivers/mg_java_ndk.c, on the thread that swapped): shown, and told. */
-    public void meglerGpuFrame(int id, int w, int h) { meglerGpuFrame(id, w, h, false); }
+    public void meglerGpuFrame(int id, int w, int h) {
+        mMeglerGpuDrawn = true;
+        meglerGpuPut(id, w, h, false, System.nanoTime(), 0);
+    }
+    /** Whether the newest frame is one that OpenGL ES drew, which may be transparent in places where an opaque view shows its colours all the same. */
+    public boolean meglerGpuDrawn() { return mMeglerGpuDrawn; }
+    private volatile boolean mMeglerGpuDrawn;
     /**
      * The same; `shown`: the shell has shown the window with it already, the texture's video lying under the views of the
      * window it composes (MediaCodec's pictures decoded on the graphics processor): the view is not drawn again for it, its
@@ -64,6 +70,10 @@
     /** The producer's own time for the newest frame, or when it came. */
     private volatile long mMeglerWhen;
     public void meglerGpuFrame(int id, int w, int h, boolean shown, long when, int turn) {
+        mMeglerGpuDrawn = false;
+        meglerGpuPut(id, w, h, shown, when, turn);
+    }
+    private void meglerGpuPut(int id, int w, int h, boolean shown, long when, int turn) {
         mMeglerWhen = when;
         // (Shown as the view last drew it: turned otherwise than that, it is to be drawn again.)
         if (mMeglerTurn != turn) shown = false;

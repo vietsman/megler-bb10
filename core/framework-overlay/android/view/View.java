@@ -1686,10 +1686,16 @@ public class View implements Drawable.Callback, KeyEvent.Callback, android.view.
         r.set(x, y, x + w, y + h);
         if (globalOffset != null) globalOffset.set(x - mScrollX, y - mScrollY);
         for (View v = this; v.mParent != null; v = v.mParent) {
-            View p = v.mParent;
+            ViewGroup p = v.mParent;
             x -= v.mLeft - p.mScrollX;
             y -= v.mTop - p.mScrollY;
-            if (!r.intersect(x, y, x + p.getWidth(), y + p.getHeight())) return false;
+            // (cut as ViewGroup.getChildVisibleRect cuts it)
+            final int pw = p.getWidth(), ph = p.getHeight();
+            if ((p.mParent == null || p.mParent.getClipChildren()) && !r.intersect(x, y, x + pw, y + ph)) return false;
+            if ((p.mGroupFlags & ViewGroup.CLIP_TO_PADDING_MASK) == ViewGroup.CLIP_TO_PADDING_MASK
+                    && !r.intersect(x + p.mPaddingLeft, y + p.mPaddingTop, x + pw - p.mPaddingRight, y + ph - p.mPaddingBottom)) return false;
+            final Rect clip = ((View) p).mClipBounds;
+            if (clip != null && !r.intersect(x + clip.left, y + clip.top, x + clip.right, y + clip.bottom)) return false;
         }
         return mRoot == null || r.intersect(0, 0, mRoot.width(), mRoot.height());
     }

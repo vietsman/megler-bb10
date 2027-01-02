@@ -6,6 +6,11 @@
  * A photo is taken while that viewfinder goes on where the camera can do both ("video snapshot"); else the viewfinder is
  * stopped for one of the photo mode's, and begun again after it. Where neither is had the core makes a photo of the last
  * picture.
+ *
+ * How its pictures lie (probe/camturn.c, a Leap, 2027-01-01). A phone's camera is mounted at 90 degrees, its front one at 270, and the camera service makes up for it: with no turn asked for a
+ * viewfinder's pictures are upright already, 720x1280, where Android's are as the sensor has them, 1280x720, and an app turns them. They were given to apps upright with the word that they are to be
+ * turned. So they are asked for turned back (`turn`), and every size is told the other way round (`side`): the service names and takes its sizes upright whatever the turn. A photo's file lies as the
+ * sensor has it in any case, and takes no turn of 0. On a square phone the camera is mounted upright, and nothing of this is done.
  */
 #include "player.h"
 
@@ -24,6 +29,8 @@ typedef struct cam {
     bool running;
     bool snapshot, flash;               /* photos beside the viewfinder; its light flashes for them */
     int width, height, fps;             /* the viewfinder's, as it was asked for */
+    int turn;                           /* what is asked of the service for a picture as the sensor has it: 360 less how it is mounted */
+    bool side;                          /* mounted on its side: its sizes are the service's the other way round */
 } cam;
 
 static int g_count = -1;
@@ -52,10 +59,16 @@ static int MEGLER_CB c_count(void *user)
 static megler_camera_info g_info[4];
 static bool g_info_known[4];
 
+/* How the camera is mounted: how far its sensor's picture is to be turned clockwise to be upright. */
+static int mounted(camera_handle_t h, camera_unit_t unit)
+{
+    uint32_t angle = 0;
+    return camera_get_native_orientation(h, &angle) == CAMERA_EOK ? (int)angle % 360 : unit == CAMERA_UNIT_FRONT ? 270 : 90;
+}
+
 static bool MEGLER_CB c_info(void *user, int index, megler_camera_info *info)
 {
     camera_handle_t h;
-    uint32_t angle = 0;
     if (index < 0 || index >= c_count(user)) return false;
     /* (Known once: an app asks often -- PackageManager.hasSystemFeature does -- and each look opened the camera.) */
     if (g_info_known[index]) {
@@ -68,7 +81,7 @@ static bool MEGLER_CB c_info(void *user, int index, megler_camera_info *info)
     info->focus = info->light = -1;
     snprintf(info->name, sizeof(info->name), "BlackBerry %s camera", info->facing == MEGLER_CAMERA_FRONT ? "front" : "rear");
     if (camera_open(g_units[index], CAMERA_MODE_RO, &h) == CAMERA_EOK) {
-        if (camera_get_native_orientation(h, &angle) == CAMERA_EOK) info->orientation = (int)angle % 360;
+        info->orientation = mounted(h, g_units[index]);
         info->focus = camera_has_feature(h, CAMERA_FEATURE_AUTOFOCUS) ? 1 : 0;
         info->light = camera_has_feature(h, CAMERA_FEATURE_VIDEOLIGHT) ? 1 : 0;
         camera_close(h);
@@ -112,14 +125,16 @@ static void *MEGLER_CB c_open(void *user, int index, megler_camera_caps *caps, i
         free(c);
         return NULL;
     }
+    c->turn = (360 - mounted(c->h, c->unit)) % 360;
+    c->side = c->turn == 90 || c->turn == 270;
     /* A video viewfinder: NV12 buffers to the app, no window of the camera's own (the default mode takes neither). */
     c->snapshot = can_mode(c->h, CAMERA_VFMODE_VIDEO_SNAPSHOT) && camera_set_vf_mode(c->h, CAMERA_VFMODE_VIDEO_SNAPSHOT) == CAMERA_EOK;
     if (!c->snapshot && (e = camera_set_vf_mode(c->h, CAMERA_VFMODE_VIDEO)) != CAMERA_EOK) player_log("camera: the video viewfinder mode refused (error %d)", (int)e);
     if (camera_get_supported_vf_resolutions(c->h, MEGLER_CAMERA_MAX_SIZES, &n, res) != CAMERA_EOK) n = 0;
     if (n > MEGLER_CAMERA_MAX_SIZES) n = MEGLER_CAMERA_MAX_SIZES;
     for (i = 0; i < n; i++) {
-        caps->sizes[i].width = (int)res[i].width;
-        caps->sizes[i].height = (int)res[i].height;
+        caps->sizes[i].width = (int)(c->side ? res[i].height : res[i].width);
+        caps->sizes[i].height = (int)(c->side ? res[i].width : res[i].height);
         caps->sizes[i].min_fps = 15;
         caps->sizes[i].max_fps = 30;
     }
@@ -202,9 +217,32 @@ static double rate_of(camera_handle_t h, double asked)
     return best > 0 ? best : most > 0 ? most : asked;
 }
 
-static camera_error_t vf_properties(cam *c, int width, int height, double rate)
+/* What the camera says it can do, into the log, where it would not do what was asked. */
+static void said_of(cam *c)
 {
-    camera_error_t e = camera_set_vf_property(c->h, CAMERA_IMGPROP_CREATEWINDOW, 0, CAMERA_IMGPROP_FORMAT, CAMERA_FRAMETYPE_NV12, CAMERA_IMGPROP_WIDTH, width,
+    double rates[32];
+    camera_res_t res[MEGLER_CAMERA_MAX_SIZES];
+    uint32_t n = 0, i;
+    bool range = false;
+    char line[500];
+    size_t at = 0;
+    line[0] = 0;
+    if (camera_get_supported_vf_framerates(c->h, CAMERA_FRAMETYPE_NV12, 32, &n, rates, &range) != CAMERA_EOK) n = 0;
+    for (i = 0; i < n && i < 32 && at < sizeof(line) - 20; i++) at += (size_t)snprintf(line + at, sizeof(line) - at, "%s%.1f", i ? ", " : "", rates[i]);
+    player_log("camera: its rates%s: %s", range ? " (the most and the least)" : "", line);
+    at = 0;
+    n = 0;
+    if (camera_get_supported_vf_resolutions(c->h, MEGLER_CAMERA_MAX_SIZES, &n, res) != CAMERA_EOK) n = 0;
+    for (i = 0; i < n && i < MEGLER_CAMERA_MAX_SIZES && at < sizeof(line) - 20; i++) at += (size_t)snprintf(line + at, sizeof(line) - at, "%s%ux%u", i ? ", " : "", (unsigned)res[i].width, (unsigned)res[i].height);
+    player_log("camera: its sizes in this mode: %s", line);
+}
+
+static camera_error_t vf_properties(cam *c, int wide, int high, double rate)
+{
+    /* (Upright, as the service has its sizes, and turned after that: with a turn set already, one camera refused its size and another took it the other way round.) */
+    const int width = c->side ? high : wide, height = c->side ? wide : high;
+    const camera_error_t upright = c->turn ? camera_set_vf_property(c->h, CAMERA_IMGPROP_ROTATION, 0) : CAMERA_EOK;
+    camera_error_t turned, e = camera_set_vf_property(c->h, CAMERA_IMGPROP_CREATEWINDOW, 0, CAMERA_IMGPROP_FORMAT, CAMERA_FRAMETYPE_NV12, CAMERA_IMGPROP_WIDTH, width,
                                               CAMERA_IMGPROP_HEIGHT, height, CAMERA_IMGPROP_FRAMERATE, rate);
     if (e != CAMERA_EOK) {
         /*
@@ -215,13 +253,15 @@ static camera_error_t vf_properties(cam *c, int width, int height, double rate)
         const camera_error_t speed = camera_set_vf_property(c->h, CAMERA_IMGPROP_FRAMERATE, rate);
         player_log("camera: the viewfinder's %dx%d at %.1f a second (%d asked) refused (error %d); by themselves: kind %d, size %d, rate %d", width, height, rate, c->fps, (int)e, (int)form, (int)size, (int)speed);
     }
+    if (c->turn && ((turned = camera_set_vf_property(c->h, CAMERA_IMGPROP_ROTATION, c->turn)) != CAMERA_EOK || upright != CAMERA_EOK))
+        player_log("camera: the viewfinder's turn by %d refused (error %d, %d)", c->turn, (int)turned, (int)upright);
     return e;
 }
 
 static bool MEGLER_CB c_start(void *user, void *camera, int width, int height, int fps, megler_camera_frame_fn frame, void *core)
 {
     cam *c = (cam *)camera;
-    const double rate = rate_of(c->h, fps > 0 ? fps : 30);
+    double rate = rate_of(c->h, fps > 0 ? fps : 30);
     camera_error_t e;
     (void)user;
     c->frame = frame;
@@ -231,7 +271,8 @@ static bool MEGLER_CB c_start(void *user, void *camera, int width, int height, i
     c->fps = fps;
     vf_properties(c, width, height, rate);
     c->running = true;
-    if ((e = camera_start_viewfinder(c->h, vf_buffer, vf_status, c)) != CAMERA_EOK && c->snapshot) {
+    e = camera_start_viewfinder(c->h, vf_buffer, vf_status, c);
+    if (e != CAMERA_EOK && c->snapshot) {
         /*
          * The video snapshot viewfinder lists sizes it will not stream at (a front camera at 640x480 and 320x240 refused with
          * CAMERA_EINVAL, while the video viewfinder took them): fall back to the video viewfinder, whose photos are taken in the
@@ -247,9 +288,25 @@ static bool MEGLER_CB c_start(void *user, void *camera, int width, int height, i
         }
     }
     if (e != CAMERA_EOK) {
-        c->running = false;
-        player_log("camera: the viewfinder would not start (error %d)", (int)e);
-        return false;
+        int k;
+        player_log("camera: the viewfinder would not start at %dx%d, %.1f a second (error %d)", width, height, rate, (int)e);
+        said_of(c);
+        /* (What it took as settings it may refuse as it starts: then its other rate, and without photos beside.) */
+        for (k = 0; k < 4 && e != CAMERA_EOK; k++) {
+            const double other = k & 1 ? 15 : 30;
+            if (k == 2) {
+                if (!c->snapshot || camera_set_vf_mode(c->h, CAMERA_VFMODE_VIDEO) != CAMERA_EOK) break;
+                c->snapshot = false;
+            }
+            vf_properties(c, width, height, rate = rate_of(c->h, other));
+            c->running = true;
+            e = camera_start_viewfinder(c->h, vf_buffer, vf_status, c);
+            player_log("camera: at %.1f a second%s: %d", rate, k >= 2 ? ", with no photos beside" : "", (int)e);
+        }
+        if (e != CAMERA_EOK) {
+            c->running = false;
+            return false;
+        }
     }
     player_log("camera: streaming %dx%d", width, height);
     return true;
@@ -284,8 +341,8 @@ static int MEGLER_CB c_photo_sizes(void *user, void *camera, megler_camera_size 
     got = (int)n < most ? (int)n : most;
     for (i = 0; i < got; i++) {
         memset(&sizes[i], 0, sizeof(sizes[i]));
-        sizes[i].width = (int)res[i].width;
-        sizes[i].height = (int)res[i].height;
+        sizes[i].width = (int)(c->side ? res[i].height : res[i].width);
+        sizes[i].height = (int)(c->side ? res[i].width : res[i].height);
     }
     return got;
 }
@@ -325,9 +382,10 @@ static bool MEGLER_CB c_photo(void *user, void *camera, int width, int height, i
     }
     if (e == CAMERA_EOK) {
         what = "the photo's size";
-        /* (As the sensor sees it: the core writes into the file how it is to be turned.) */
-        e = camera_set_photo_property(c->h, CAMERA_IMGPROP_FORMAT, CAMERA_FRAMETYPE_JPEG, CAMERA_IMGPROP_WIDTH, width, CAMERA_IMGPROP_HEIGHT, height, CAMERA_IMGPROP_ROTATION, 0,
-                                      CAMERA_IMGPROP_JPEGQFACTOR, quality > 0 && quality <= 100 ? quality : 90);
+        /* (Its file is as the sensor sees it, and says how it is to be turned, as the core does too. No turn is asked for: one of 0 is refused, and all the rest with it; its quality by itself, for the
+           photo mode refuses that.) */
+        e = camera_set_photo_property(c->h, CAMERA_IMGPROP_FORMAT, CAMERA_FRAMETYPE_JPEG, CAMERA_IMGPROP_WIDTH, c->side ? height : width, CAMERA_IMGPROP_HEIGHT, c->side ? width : height);
+        camera_set_photo_property(c->h, CAMERA_IMGPROP_JPEGQFACTOR, quality > 0 && quality <= 100 ? quality : 90);
     }
     if (e == CAMERA_EOK) {
         if (c->flash) camera_config_flash(c->h, flash == MEGLER_CAMERA_FLASH_ON ? CAMERA_FLASH_ON : flash == MEGLER_CAMERA_FLASH_AUTO ? CAMERA_FLASH_AUTO : CAMERA_FLASH_OFF);

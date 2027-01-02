@@ -422,6 +422,7 @@ public final class AppRunner {
         // process of the first of them, which it starts in place of its launcher activity.
         Restarts.Again again = Restarts.take();
         String request = again != null ? null : Native.requestedActivity();
+        Push.begins(request);
         noteSignIn(request);
         // Or brought back, the system having ended it out of the user's sight: the process of the page it was on (megler.KeptTask).
         // (Not for a start in the background, which shows no page: the task waits for the user's.)
@@ -982,7 +983,6 @@ public final class AppRunner {
         for (Activity o : sStack) if (o.meglerCaller() == a) o.meglerSetCaller(n);
         AppResults.replaced(a, n);
         Pickers.replaced(a, n);
-        Permissions.replaced(a, n);
         n.meglerCreate(state);
         if (!n.isFinishing()) {
             n.meglerStart();
@@ -1110,10 +1110,12 @@ public final class AppRunner {
         // (Asked after every change of the stack: one that comes while nobody sees the app is one of what is kept of it.)
         if (sPausedByHost) KeptTask.again();
         int want = -1;
+        long began = 0;
         for (int i = sStack.size() - 1; i >= 0; i--) {
             Activity a = sStack.get(i);
             if (a.isFinishing()) continue;
             int o = a.getRequestedOrientation();
+            began = a.meglerHeldSince();
             if (o == 3) continue;
             if (a instanceof KeptTask.Page) {
                 want = o;
@@ -1127,6 +1129,7 @@ public final class AppRunner {
         want = PhoneSettings.orientationFor(want);
         if (want == sOrientation) return;
         sOrientation = want;
+        if (began != 0) android.hardware.display.DisplayManager.meglerTurnFor(began);
         Native.setOrientation(want);
     }
     /**
@@ -1163,7 +1166,7 @@ public final class AppRunner {
         if (request != null && request.startsWith(BACKGROUND)) request = request.substring(BACKGROUND.length());
         // (not an activity, but an app's requests for its feature modules or its licence checks, in the Play Store:
         // megler.PlaySplits, megler.PlayLicensing)
-        if (PlaySplits.requested(request) || PlayLicensing.requested(request)) return;
+        if (PlaySplits.requested(request) || PlayLicensing.requested(request) || Push.requested(request)) return;
         // (a channel another app's process made to this one: megler.Ipc; a notification of an earlier run of the app)
         if (Ipc.requested(request) || Notifications.requested(request)) return;
         Intent i = requested(request);
@@ -1201,7 +1204,8 @@ public final class AppRunner {
     public static boolean startedInBackground() { return sBackground; }
 
     private static boolean relayed(String request) {
-        return request.startsWith(PlaySplits.MARKER) || request.startsWith(PlayLicensing.MARKER) || request.startsWith(Ipc.MARKER) || request.startsWith(Notifications.MARKER);
+        return request.startsWith(PlaySplits.MARKER) || request.startsWith(PlayLicensing.MARKER) || request.startsWith(Ipc.MARKER) || request.startsWith(Notifications.MARKER)
+            || request.startsWith(Push.MARKER);
     }
     private static Manifest.Component askedFor(String request) {
         int at = request.indexOf('~');
@@ -1271,7 +1275,9 @@ public final class AppRunner {
             by.addFlags(i.getFlags());
             android.content.pm.ResolveInfo ri = null;
             try { ri = from.getPackageManager().resolveActivity(by, android.content.pm.PackageManager.MATCH_DEFAULT_ONLY); } catch (RuntimeException e) { }
-            if (ri != null && ri.activityInfo != null && ri.activityInfo.packageName != null && ri.activityInfo.name != null) {
+            // (Only to an activity that is there: what stands for an app of the phone's own, its mail or its calculator, is known by what the selector says alone.)
+            if (ri != null && ri.activityInfo != null && ri.activityInfo.packageName != null && ri.activityInfo.name != null
+                    && (Native.packageName().equals(ri.activityInfo.packageName) || PhoneApps.find(ri.activityInfo.packageName) != null)) {
                 final Intent launched = new Intent(i);
                 launched.setSelector(null);
                 launched.setComponent(new android.content.ComponentName(ri.activityInfo.packageName, ri.activityInfo.name));

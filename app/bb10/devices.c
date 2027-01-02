@@ -1,8 +1,8 @@
 /*
- * The phone's sensors, location and microphone for an app (megler_sensor_host, megler_location_host,
- * megler_microphone_host), with BlackBerry 10's BPS and QSA.
+ * The phone's sensors for an app (megler_sensor_host), with BlackBerry 10's BPS. (The location is location.c's, the
+ * microphone mic.c's.)
  *
- * BPS delivers a sensor's or the location's events to the thread that asked for them, which is the player's main loop
+ * BPS delivers a sensor's events to the thread that asked for them, which is the player's main loop
  * (player.c): the app's threads ask (start, stop) by changing what is wanted, and the loop asks BPS for it at its next turn
  * (player_devices_apply, a fifth of a second at most), and hands each event over here (player_devices_event).
  *
@@ -11,18 +11,14 @@
  * gyroscope into degrees a second.
  */
 #include "player.h"
-#include "qsa.h"
 
 #include <bps/audiodevice.h>
 #include <bps/bps.h>
-#include <bps/geolocation.h>
 #include <bps/sensor.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <string.h>
-#include <sys/asoundlib.h>
-#include <time.h>
 
 /* ---------------------------------------------------------------------------------------------------------- sensors */
 
@@ -101,78 +97,6 @@ megler_sensor_host player_sensor_host(void)
     return h;
 }
 
-/* --------------------------------------------------------------------------------------------------------- location */
-
-static volatile int g_loc_want_ms = -1, g_loc_have_ms = -1;
-static megler_location g_fix;
-static bool g_has_fix;
-
-static int MEGLER_CB l_access(void *user, bool ask)
-{
-    (void)user;
-    (void)ask;
-    return MEGLER_LOCATION_ON;
-}
-
-static bool g_place_set;
-static long long now_ms(void);
-
-/* Megler's setting "a place set by hand" (settings.c): every fix is that place, and the phone's own is never asked. */
-void player_location_place(double latitude, double longitude)
-{
-    pthread_mutex_lock(&g_lock);
-    memset(&g_fix, 0, sizeof(g_fix));
-    g_fix.latitude = latitude;
-    g_fix.longitude = longitude;
-    g_fix.accuracy_m = 20;
-    g_fix.time_ms = 0;
-    g_fix.source = MEGLER_LOCATION_NETWORK;
-    g_has_fix = true;
-    g_place_set = true;
-    pthread_mutex_unlock(&g_lock);
-    player_log("location: the place set in Megler's settings, %.5f,%.5f", latitude, longitude);
-}
-
-static bool MEGLER_CB l_start(void *user, int interval_ms)
-{
-    (void)user;
-    g_loc_want_ms = interval_ms < 1000 ? 1000 : interval_ms;
-    return true;
-}
-
-static void MEGLER_CB l_stop(void *user)
-{
-    (void)user;
-    g_loc_want_ms = -1;
-}
-
-static bool MEGLER_CB l_last(void *user, megler_location *fix)
-{
-    bool has;
-    (void)user;
-    pthread_mutex_lock(&g_lock);
-    has = g_has_fix;
-    if (has) *fix = g_fix;
-    pthread_mutex_unlock(&g_lock);
-    if (has && g_place_set) {
-        /* (A new fix as often as one is asked for, once a minute for whoever only looks: with the time of the asking each call had one, and what is told of every fix was told four times a second.) */
-        const long long every = g_loc_want_ms > 0 ? g_loc_want_ms : 60000, now = now_ms();
-        fix->time_ms = now - now % every;
-    }
-    return has;
-}
-
-megler_location_host player_location_host(void)
-{
-    megler_location_host h;
-    memset(&h, 0, sizeof(h));
-    h.access = l_access;
-    h.start = l_start;
-    h.stop = l_stop;
-    h.last = l_last;
-    return h;
-}
-
 /* ------------------------------------------------------------------------------------- the main loop's part of it */
 
 /* What is wanted, asked of BPS: on the main loop's thread, the one its events come to. */
@@ -206,7 +130,7 @@ static void route_told(audiodevice_device_t d, const char *path)
 
 void player_devices_apply(void)
 {
-    int i, want, loc;
+    int i, want;
     if (!g_route_asked) {
         g_route_asked = true;
         if (audiodevice_request_events(0) != BPS_SUCCESS) player_log("audio: the output device's changes are not told");
@@ -226,24 +150,7 @@ void player_devices_apply(void)
         }
         g_have_ms[i] = want;
     }
-    loc = g_place_set ? -1 : g_loc_want_ms;
-    if (loc != g_loc_have_ms) {
-        if (loc < 0) {
-            geolocation_stop_events(0);
-        } else {
-            geolocation_set_period((unsigned)(loc / 1000));
-            if (g_loc_have_ms < 0 && geolocation_request_events(0) != BPS_SUCCESS) player_log("location: refused (the access_location_services permission?)");
-            else player_log("location: a fix every %d s", loc / 1000);
-        }
-        g_loc_have_ms = loc;
-    }
-}
-
-static long long now_ms(void)
-{
-    struct timespec t;
-    clock_gettime(CLOCK_REALTIME, &t);
-    return (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+    player_location_apply();
 }
 
 /* A BPS event of the sensors' or the location's domain: true when it was one. */
@@ -298,119 +205,5 @@ bool player_devices_event(bps_event_t *ev)
         megler_sensor_push(&s);
         return true;
     }
-    if (domain == geolocation_get_domain()) {
-        if (bps_event_get_code(ev) == GEOLOCATION_INFO) {
-            megler_location f;
-            memset(&f, 0, sizeof(f));
-            f.latitude = geolocation_event_get_latitude(ev);
-            f.longitude = geolocation_event_get_longitude(ev);
-            f.accuracy_m = (float)geolocation_event_get_accuracy(ev);
-            if (geolocation_event_is_altitude_valid(ev)) {
-                f.altitude = geolocation_event_get_altitude(ev);
-                f.has |= MEGLER_LOCATION_HAS_ALTITUDE;
-            }
-            if (geolocation_event_is_altitude_accuracy_valid(ev)) {
-                f.altitude_accuracy_m = (float)geolocation_event_get_altitude_accuracy(ev);
-                f.has |= MEGLER_LOCATION_HAS_ALTITUDE_ACCURACY;
-            }
-            if (geolocation_event_is_speed_valid(ev)) {
-                f.speed_mps = (float)geolocation_event_get_speed(ev);
-                f.has |= MEGLER_LOCATION_HAS_SPEED;
-            }
-            if (geolocation_event_is_heading_valid(ev)) {
-                f.bearing_deg = (float)geolocation_event_get_heading(ev);
-                f.has |= MEGLER_LOCATION_HAS_BEARING;
-            }
-            f.time_ms = now_ms();
-            f.source = geolocation_event_is_coarse(ev) ? MEGLER_LOCATION_NETWORK : MEGLER_LOCATION_SATELLITES;
-            pthread_mutex_lock(&g_lock);
-            g_fix = f;
-            g_has_fix = true;
-            pthread_mutex_unlock(&g_lock);
-        }
-        return true;
-    }
-    return false;
-}
-
-/* ------------------------------------------------------------------------------------------------------- microphone */
-
-static snd_pcm_t *g_mic;
-static pthread_t g_mic_thread;
-static volatile int g_mic_on;
-static int g_mic_frame_bytes;
-
-static void *mic_main(void *arg)
-{
-    int16_t buf[2 * 1024];
-    struct sched_param sp;
-    (void)arg;
-    /* (Above the app's threads, as the output's own: audio.c, out_main. What it is late for is lost.) */
-    memset(&sp, 0, sizeof(sp));
-    sp.sched_priority = 19;
-    pthread_setschedparam(pthread_self(), SCHED_RR, &sp);
-    while (g_mic_on) {
-        ssize_t r = qsa_read(g_mic, buf, sizeof(buf));
-        if (r <= 0) {
-            snd_pcm_plugin_prepare(g_mic, SND_PCM_CHANNEL_CAPTURE);
-            continue;
-        }
-        megler_microphone_push(buf, (int)(r / g_mic_frame_bytes));
-    }
-    return NULL;
-}
-
-static bool MEGLER_CB m_start(void *user, int rate, int channels)
-{
-    snd_pcm_channel_params_t p;
-    int card = 0, device = 0, r;
-    (void)user;
-    if (g_mic_on) return true;
-    if (!player_permitted("microphone")) return false;
-    if ((r = snd_pcm_open_preferred(&g_mic, &card, &device, SND_PCM_OPEN_CAPTURE)) < 0) {
-        player_log("microphone: none (%s)", snd_strerror(r));
-        return false;
-    }
-    memset(&p, 0, sizeof(p));
-    p.channel = SND_PCM_CHANNEL_CAPTURE;
-    p.mode = SND_PCM_MODE_BLOCK;
-    p.start_mode = SND_PCM_START_DATA;
-    p.stop_mode = SND_PCM_STOP_ROLLOVER;
-    p.format.interleave = 1;
-    p.format.format = SND_PCM_SFMT_S16_LE;
-    p.format.rate = rate;
-    p.format.voices = channels;
-    p.buf.block.frag_size = rate / 50 * 2 * channels;
-    p.buf.block.frags_min = 1;
-    p.buf.block.frags_max = 8;
-    if ((r = snd_pcm_plugin_params(g_mic, &p)) < 0) {
-        player_log("microphone: refused (%s, why %u)", snd_strerror(r), p.why_failed);
-        snd_pcm_close(g_mic);
-        return false;
-    }
-    snd_pcm_plugin_prepare(g_mic, SND_PCM_CHANNEL_CAPTURE);
-    g_mic_frame_bytes = 2 * channels;
-    g_mic_on = 1;
-    pthread_create(&g_mic_thread, NULL, mic_main, NULL);
-    player_log("microphone: QSA card %d device %d, %d Hz, %d channels", card, device, rate, channels);
-    return true;
-}
-
-static void MEGLER_CB m_stop(void *user)
-{
-    (void)user;
-    if (!g_mic_on) return;
-    g_mic_on = 0;
-    pthread_join(g_mic_thread, NULL);
-    snd_pcm_close(g_mic);
-    g_mic = NULL;
-}
-
-megler_microphone_host player_microphone_host(void)
-{
-    megler_microphone_host h;
-    memset(&h, 0, sizeof(h));
-    h.start = m_start;
-    h.stop = m_stop;
-    return h;
+    return player_location_event(ev);
 }

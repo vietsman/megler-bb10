@@ -55,6 +55,10 @@ const mg_jhle *mg_java_gl_natives(void);
  * window) a pbuffer whose frames are read back for its consumer. Made with the first of `configs` (EGL configurations) that EGL
  * makes a pbuffer with; NULL when none.
  */
+/* A camera's picture in memory that OpenGL ES samples (megler_gfx_host.camera_picture); NULL: the shell has none. */
+void *mg_java_gl_camera_picture(void **pool, int width, int height, u8 **luma, u8 **chroma, int *stride, void **image);
+void mg_java_gl_camera_picture_done(void *picture);
+void mg_java_gl_camera_pool_done(void **pool);
 void *mg_java_gl_window_surface(mg_jobj *view, int width, int height, void *const *configs, int count);
 /* The pbuffer it is now (EGL's surface, which the app's stands for) and its size; either pointer may be NULL. */
 void *mg_java_gl_window_handle(void *surface, int *width, int *height);

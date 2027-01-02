@@ -38,7 +38,7 @@ import java.util.Map;
  *   webview-layer-borders        show-composited-layer-borders: a border round each of Chromium's layers
  *   webview-verbose-logging      webview-verbose-logging: the WebView's command line and its variations' state in the log
  *   webview-hit-test-opaqueness  HitTestOpaqueness left as the field trial testing config has it (on)
- *   webview-no-gpu-raster        pages rasterized on the processor (see switches(), below, for the one on the graphics processor)
+ *   no-webview-gpu-raster        pages rasterized by the processor on BlackBerry 10 with OpenGL ES 2, where the graphics processor does it (see switches(), below)
  *
  * And switches no flag of the list has, put on the WebView's command line by Megler itself (switches(), below): the
  * graphics processor's memory Chromium may take, in a 32-bit process, and the extensions a page is not to be offered; and the
@@ -109,10 +109,13 @@ public final class WebViewFlags {
              * its processor does and the tiles need not be copied to it every frame: on a Classic (OpenGL ES 2), anim.html in
              * one WebView filling the screen, the functor's draw went from 12.5 to 9.4 ms (Chromium's draw 10.4 to 7.4), the
              * UI thread's frame from 16.6 to 13.7 ms and 50 to 56 frames a second. With the turns it was slower than the
-             * processor's raster (23 against 19.5 ms), which is why it was not on. The flag webview-no-gpu-raster leaves
-             * pages rasterized on the processor; other phones' and OpenGL ES 3 are left as they were.
+             * processor's raster (23 against 19.5 ms).
+             * On a Leap (Adreno 225) the shadows of boxes with round corners had broken pixels there: the driver's fault with the
+             * loops of Skia's blur, which are written out for it now (core/src/ndk/mg_egl.c, w_loops_source).
+             * The first Z10 (STL100-1) has another make's graphics processor, a PowerVR, which nobody has looked at: its pages are
+             * the processor's. The flag no-webview-gpu-raster leaves them to it everywhere.
              */
-            if (!Native.flag("webview-no-gpu-raster") && "BlackBerry".equals(Native.systemName()) && EGLNative.glesVersion() < 0x30000) s.put("enable-gpu-rasterization", "");
+            if (!Native.flag("no-webview-gpu-raster") && "BlackBerry".equals(Native.systemName()) && EGLNative.glesVersion() < 0x30000 && divides()) s.put("enable-gpu-rasterization", "");
             /*
              * Chromium's library prefetcher (base/android/library_loader/library_prefetcher.cc; the feature WebViewPrefetchNativeLibrary) forks
              * the app's process twice as a WebView starts -- once from the browser's start, once from the renderer's -- each a copy of the whole
@@ -141,6 +144,17 @@ public final class WebViewFlags {
     }
 
     private static Map<String, String> sSwitches;
+
+    /** Whether the processor has an instruction for a division: the Snapdragons have, the first Z10's Cortex-A9 has not. */
+    private static boolean divides() {
+        try (java.io.BufferedReader r = new java.io.BufferedReader(new java.io.FileReader("/proc/cpuinfo"))) {
+            for (String l; (l = r.readLine()) != null;) if (l.startsWith("Features")) return l.contains("idiva");
+        } catch (java.io.IOException e) {
+            /* (not known: the processor's) */
+        }
+        return false;
+    }
+
     private static boolean guardless() { return !Abis.IS_64 && Native.flag("no-ref-guard"); }
 
     /** The WebView's switches of the app's flags/webview-flags, one a line (name or name=value); null when there are none. */

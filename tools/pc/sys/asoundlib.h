@@ -1,10 +1,10 @@
-/* QSA's calls app/bb10/audio.c makes, for tools/test-audio.c. */
+/* QSA's calls app/bb10/audio.c and mic.c make, for tools/test-audio.c and tools/test-mic.c. */
 #ifndef PC_ASOUNDLIB_H
 #define PC_ASOUNDLIB_H
 #include <stdint.h>
 #include <sys/types.h>
 typedef struct snd_pcm snd_pcm_t;
-enum { SND_PCM_OPEN_PLAYBACK = 1, SND_PCM_CHANNEL_PLAYBACK = 0, SND_PCM_MODE_BLOCK = 2, SND_PCM_START_GO = 3, SND_PCM_STOP_ROLLOVER = 4, SND_PCM_SFMT_S16_LE = 2, SND_PCM_PARAMS_NO_CHANNEL = 10 };
+enum { SND_PCM_OPEN_PLAYBACK = 1, SND_PCM_OPEN_CAPTURE = 2, SND_PCM_CHANNEL_PLAYBACK = 0, SND_PCM_CHANNEL_CAPTURE = 1, SND_PCM_START_DATA = 1, SND_PCM_MODE_BLOCK = 2, SND_PCM_START_GO = 3, SND_PCM_STOP_ROLLOVER = 4, SND_PCM_SFMT_S16_LE = 2, SND_PCM_PARAMS_NO_CHANNEL = 10 };
 typedef struct snd_pcm_channel_params_t {
     int channel, mode, start_mode, stop_mode;
     struct { int interleave, format, rate, voices; } format;

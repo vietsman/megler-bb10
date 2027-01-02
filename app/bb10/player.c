@@ -34,6 +34,7 @@
 #include "run/mg_run.h"
 #include "host/mg_heap_qnx.h"
 #include "host/mg_host.h"
+#include "ndk/mg_egl.h"
 
 #include <sys/mman.h>
 #include <dlfcn.h>
@@ -52,6 +53,7 @@
 #include <semaphore.h>
 #include <signal.h>
 #include <spawn.h>
+#include <sys/procmgr.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -670,6 +672,7 @@ static void *flags_main(void *unused)
             g_flags_there = 1;
             player_wake();
         }
+        player_push_look();
         usleep(500000);
     }
     return NULL;
@@ -799,6 +802,26 @@ static volatile int g_storage_asked;
 static char g_storage_package[256], g_storage_apk[1100];
 static int g_data_lock = -1;
 
+/* And the same for megler-push, which is let into no app's folder: push/running/<package> in the shared one says that the app runs (app/bb10-push/push.c, runs). */
+static void running_lock(void)
+{
+    static int fd = -1;
+    char p[400];
+    struct flock l;
+    if (fd >= 0 || !g_storage_package[0]) return;
+    mkdirs("/accounts/1000/shared/misc/megler/push/running");
+    snprintf(p, sizeof(p), "/accounts/1000/shared/misc/megler/push/running/%s", g_storage_package);
+    fd = open(p, O_RDWR | O_CREAT, 0666);
+    if (fd < 0) return;
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+    memset(&l, 0, sizeof(l));
+    l.l_type = F_WRLCK;
+    l.l_whence = SEEK_SET;
+    if (fcntl(fd, F_SETLK, &l) == 0) return;
+    close(fd);
+    fd = -1;
+}
+
 static void data_lock(void)
 {
     char p[1100];
@@ -809,7 +832,20 @@ static void data_lock(void)
     memset(&l, 0, sizeof(l));
     l.l_type = F_WRLCK;
     l.l_whence = SEEK_SET;
-    fcntl(g_data_lock, F_SETLK, &l);
+    if (fcntl(g_data_lock, F_SETLK, &l) == 0) running_lock();
+}
+
+/* megler-push asked for, which the phone has ended (pushed.c, player_push_look). */
+static void push_ask(void)
+{
+    navigator_invoke_invocation_t *inv = NULL;
+    if (navigator_invoke_invocation_create(&inv) != BPS_SUCCESS) return;
+    navigator_invoke_invocation_set_id(inv, "megler.push");
+    navigator_invoke_invocation_set_target(inv, "megler.push.headless");
+    navigator_invoke_invocation_set_action(inv, "bb.action.OPEN");
+    navigator_invoke_invocation_set_type(inv, "application/x-megler-push");
+    player_log("messages: megler-push does not run: %s", navigator_invoke_invocation_send(inv) == BPS_SUCCESS ? "the phone is asked for it" : "and could not be asked for");
+    navigator_invoke_invocation_destroy(inv);
 }
 
 /* The process that has the app's data folder, 0 where none has (or it is this one). */
@@ -1095,10 +1131,13 @@ static void compile_leave(int sig) { (void)sig; g_compile_left = 1; }
 
 /* (The core has ended the app before it compiled anything: no word of the compile comes, and the library waited for one for good.) */
 static volatile int g_compile_ended;
+static char g_compile_why[400];             /* (for the library's log: this process's own goes with its folder) */
 static void MEGLER_CB compile_ended(void *user, int status, const char *reason)
 {
     (void)user;
     player_log("the app ended before it was compiled (status %d%s%s)", status, reason ? ": " : "", reason ? reason : "");
+    snprintf(g_compile_why, sizeof(g_compile_why), "status %d%s%.*s", status, reason ? ", " : "", reason ? (int)strcspn(reason, "\r\n") : 0, reason ? reason : "");
+    __sync_synchronize();
     g_compile_ended = 1;
 }
 
@@ -1149,7 +1188,7 @@ static int compile_main(megler_run_config *run, const char *package, const char 
             else if (player_compile_rests(package, beside, in_place, second ? 500 : 300, &g_compile_left)) late = 0, away = false;
         }
         if (g_compile_ended && g_compile_result < 0) {
-            printf("compiled: %s ended before it was\n", package);
+            printf("compiled: %s ended before it was (%s)\n", package, g_compile_why);
             log_write();
             return 5;
         }
@@ -1219,6 +1258,21 @@ static void belt_answered(int verdict, void *user)
     if (g_belt_id[0] && g_belt_answer) g_belt_answer(g_belt_id, verdict == MEGLER_BACK_TAKEN);
 }
 
+/*
+ * An app started for its message comes from root (push.c, start_script: __root, then `on -u 100:...`), and a program that root made another user's may be root again when it asks: BB10 lets it, as
+ * probe/rootagain.c shows. Nothing of the app's code is to have that: given up for good before any of it runs, by this program and all it starts. False: it could still be root.
+ */
+static bool root_given_up(void)
+{
+    const unsigned no = PROCMGR_ADN_NONROOT | PROCMGR_AOP_DENY | PROCMGR_AOP_LOCK | PROCMGR_AOP_INHERIT_YES;
+    const uid_t me = geteuid();
+    const int r = procmgr_ability(0, no | PROCMGR_AID_SETUID, no | PROCMGR_AID_SETGID, no | PROCMGR_AID_SPAWN_SETUID, no | PROCMGR_AID_SPAWN_SETGID, PROCMGR_AID_EOL);
+    if (me == 0 || seteuid(0) != 0) return me != 0;
+    player_log("root could not be given up (error %d)", r);
+    seteuid(me);
+    return false;
+}
+
 int main(int argc, char **argv)
 {
     static megler_config cfg;
@@ -1228,7 +1282,11 @@ int main(int argc, char **argv)
     int density = 0, i, quit = 0;             /* (0: by the screen, density_of) */
     char *report, package[256], label[256], held[32];
     static char code[1100];
+<<<<<<< HEAD
     bool java, compile = false, more = false, in_place = false, second = false, light = false, push_meta_done = false;
+=======
+    bool java, compile = false, more = false, in_place = false, second = false, light = false, pushed = false;
+>>>>>>> main
 
     if (argc > 1 && !strcmp(argv[1], "--tool")) return player_tool(argc - 1, argv + 1);
     mg_guest_tp_early();   /* the key at the first of the process: a library's patch record holds its slot */
@@ -1259,11 +1317,16 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--second")) second = true;
         else if (!strcmp(argv[i], "--light")) light = true;
         else if (!strcmp(argv[i], "--more")) more = true;
+        else if (!strcmp(argv[i], "--push")) pushed = true;
         else if (!apk) apk = argv[i];
     }
     if (!apk) {
         fprintf(stderr, "usage: %s <apk> [--data <dir>] [--root <android root>] [--apps <dir>] [--density <dpi>]\n", argv[0]);
         return 2;
+    }
+    if (pushed && !root_given_up()) {
+        player_log("this app was started for its message with a way back to root that does not close: it is not run so");
+        return 1;
     }
     mkdirs(g_player.data_dir);
     if (compile && light) {
@@ -1319,7 +1382,8 @@ int main(int argc, char **argv)
         fflush(NULL);
         _exit(i);
     }
-    log_from_start(apk);
+    /* (Started for the messages it has, it may find the app running: that one's log is left alone, and this one's begins once it is sure to be the app's only one.) */
+    if (!pushed) log_from_start(apk);
     phone_first(true);
     if (bps_initialize() != BPS_SUCCESS) player_log("bps_initialize failed");
     if (screen_create_context(&g_player.ctx, SCREEN_APPLICATION_CONTEXT) != 0) {
@@ -1372,7 +1436,7 @@ int main(int argc, char **argv)
     player_permissions_app(package, label);
     if (java) player_phonewatch(package, report);
     free(report);
-    log_to_shared(package);
+    if (!pushed) log_to_shared(package);
     player_settings_apply(package[0] ? package : NULL, &density);
     {
         /* (The app's own files/webview-vsync, before the shell window is made ahead of the app.) */
@@ -1413,6 +1477,13 @@ int main(int argc, char **argv)
     wake_begin();
 
     background_check(0);
+    if (pushed) {
+        /* (By megler-push, for the messages the app has: as for another app's request, and no window of it is ever seen.) */
+        g_background = true;
+        g_background_at = since_start();
+        megler_run_behind();
+        megler_start_activity(MEGLER_BACKGROUND_PREFIX MEGLER_PUSH_REQUEST);
+    }
     if (g_card && !g_background) background_await();
     if (g_background && !g_card) window_unseen();
     snprintf(g_storage_package, sizeof(g_storage_package), "%s", package);
@@ -1421,6 +1492,25 @@ int main(int argc, char **argv)
     if (package[0]) player_push_state(package, "start");
     if (!g_background) in_front(true);       /* (from its start on; then as its window is: win_shown) */
     data_lock();
+    if (data_holder() > 0) {
+        /* (The app runs already: it has its messages. Or one that was started for them runs, and the user opens the app.) */
+        if (pushed) {
+            player_log("messages: the app runs already, process %d", (int)data_holder());
+            player_log_flush();
+            return 0;
+        }
+        if (!g_background && player_push_give_way(data_holder(), data_holder)) data_lock();
+    }
+    if (pushed) {
+        log_from_start(apk);
+        log_to_shared(package);
+        player_push_alone();
+    }
+    if (java) player_push_begin(package, storage);
+    if (java && !g_background) {
+        char key[24];
+        if (player_hub_pressed(key, sizeof(key))) player_notice_pressed(key);
+    }
     if (g_storage_asked) {
         storage_main(NULL);
         navigator_card_close("done", NULL, NULL);
@@ -1479,6 +1569,7 @@ int main(int argc, char **argv)
         run.bluetooth = player_bluetooth_host();
         player_services(package[0] ? package : NULL, &run.gms_apk_path, &run.gms_splits_dir, &run.gsf_apk_path, &run.gms_backend);
         run.keyboard = player_keyboard_host();
+        player_method_begin();
         run.system = player_system_host();
         player_permissions_host(&run.system);
         player_cards_host(&run.system, package);
@@ -1509,6 +1600,7 @@ int main(int argc, char **argv)
         int got;
         player_devices_apply();
         player_keyboard_apply();
+        if (player_push_asked()) push_ask();
         player_installs_apply();
         if (g_away) {
             g_away = false;
@@ -1610,6 +1702,8 @@ int main(int argc, char **argv)
                     player_log("navigator: back (%d)", r);
                     if (r == MEGLER_BACK_LEAVE && !g_belt_home) put_away();
                 }
+            } else if (code == NAVIGATOR_WINDOW_ACTIVE || code == NAVIGATOR_WINDOW_COVER_EXIT) {
+                if (!g_background) player_window_again();
             } else if (code == NAVIGATOR_WINDOW_STATE) {
                 g_win_state = (int)navigator_event_get_window_state(ev);
                 win_shown();

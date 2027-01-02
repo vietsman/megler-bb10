@@ -45,7 +45,10 @@ class Canvas:
         self.m([1, 0, 0, 0, 1, 0])
     def m(self, m): T.t_matrix(self.g, self.c, floats(m))
     def save(self): T.t_save(self.g, self.c)
-    def layer(self, alpha): T.t_layer(self.g, self.c, alpha, 3)
+    def layer(self, alpha, blend=3): T.t_layer(self.g, self.c, alpha, blend)
+    def cliprect(self, l, t, r, b): T.t_clip_rect(self.g, self.c, F(l), F(t), F(r), F(b))
+    def soft(self, l, t, r, b, q, color, style, width, blend): T.t_round(self.g, self.c, F(l), F(t), F(r), F(b), F(q), U(color), style, F(width), blend, 0)
+    def softpath(self, path, color, style, width, blend): T.t_path_blend(self.g, self.c, floats(path), len(path), 0, U(color), style, F(width), blend)
     def blur(self, bounds, alpha, rx, ry, clamp): T.t_layer_blur(self.g, self.c, floats(bounds), alpha, F(rx), F(ry), clamp)
     def restore(self): T.t_restore(self.g, self.c)
     def clip(self, path, op=1): T.t_clip(self.g, self.c, floats(path), len(path), 0, op)
@@ -223,6 +226,97 @@ wrong = sum(w[0] > 700 or w[1] > 1.7 for w in worst)
 bad += wrong
 print('rectangles by each blend mode: %d scenes, %d differ; the worst (pixels far off, the average, the mode, which): %s; the average of all %.2f of 255' % (len(worst), wrong, worst[:6], sum(w[1] for w in worst) / len(worst)))
 
+# Round shapes and paths by each blend mode, smooth at their edges: a hole with round corners, a layer cut to a circle.
+state = R.getstate()
+R.seed(int(os.environ.get('SEED', '7')) + 1)
+worst = []
+for n in range(int(os.environ.get('SOFT', '190'))):
+    blend = n % 19
+    ops = [('layer', R.choice((255, 160)))] if n % 2 else []
+    ops += [o for o in scene(0) if o[0] != 'm'][:4]
+    if n % 5 == 1: ops.append(('clip', rounded(20, 20, 180, 160, 30)))
+    if n % 5 == 2: ops.append(('clip', figure()))
+    if n % 5 == 3: ops.append(('m', matrix(True)))
+    for _ in range(2):
+        color, style = R.choice((0xFF000000, 0x90000000, 0)) | R.randrange(1 << 24), R.randrange(2)
+        ops.append(('soft', *box(), R.choice((6, 14, -1)), color, style, 5, blend) if R.random() < .6 else ('softpath', icon(R.uniform(50, 150), R.uniform(50, 130), R.uniform(12, 30)), color, style, 4, blend))
+    if n % 2: ops.append(('restore',))
+    out = []
+    for gpu in (0, 1):
+        c = Canvas(gpu)
+        for op in ops: getattr(c, op[0])(*op[1:])
+        out.append(c.end())
+    d = np.abs(out[0].astype(int) - out[1].astype(int)).max(axis=2)
+    worst.append((int((d > 90).sum()), round(float(d.mean()), 2), blend, n))
+worst.sort(reverse=True)
+wrong = sum(w[0] > 150 or w[1] > 1.8 for w in worst)
+bad += wrong
+print('round shapes and paths by each blend mode: %d scenes, %d differ; the worst (pixels far off, the average, the mode, which): %s; the average of all %.2f of 255' % (len(worst), wrong, worst[:6], sum(w[1] for w in worst) / len(worst)))
+
+# Many layers, one after another and within one another, each a part of the canvas or all of it, put on by several blend modes and through clips of any kind: each is drawn into a texture of
+# its own size before the picture is (gpu.c, rec_run).
+worst = []
+for n in range(int(os.environ.get('LAYERS', '150'))):
+    ops, depth = [], 0
+    for _ in range(R.randint(6, 40)):
+        k = R.randrange(9)
+        color = R.choice((255, 200, 90)) << 24 | R.randrange(1 << 24)
+        if k < 3 and depth < 7:
+            ops.append(('save',)); depth += 1
+            if R.random() < .7: ops.append(('cliprect', *box()))
+            if R.random() < .3: ops.append(('clip', R.choice((figure(), rounded(*box(), 9))), R.choice((1, 1, 0))))
+            ops.append(('layer', R.choice((255, 140)), R.choice((3, 3, 3, 1, 5, 6, 8, 10)))); depth += 1
+        elif k < 6 and depth: ops.append(('restore',)); depth -= 1
+        elif k == 6: ops.append(('softpath', figure(), color, 0, 1, 3))
+        elif k == 7: ops.append(('clip', figure(), R.choice((1, 0)))) if depth else None
+        else: ops.append(('soft', *box(), R.choice((0, 8, -1)), color, 0, 1, R.choice((3, 3, 0, 8))))
+    ops = [o for o in ops if o] + [('restore',)] * depth
+    out = []
+    if n % 9 == 4: T.player_gpu_trim()
+    for gpu in (0, 1):
+        c = Canvas(gpu)
+        for op in ops: getattr(c, op[0])(*op[1:])
+        out.append(c.end())
+    d = np.abs(out[0].astype(int) - out[1].astype(int)).max(axis=2)
+    worst.append((int((d > 90).sum()), round(float(d.mean()), 2), len(ops), n))
+worst.sort(reverse=True)
+wrong = sum(w[0] > 150 + 12 * w[2] or w[1] > 2.5 for w in worst)
+bad += wrong
+print('many layers: %d scenes, %d differ; the worst (pixels far off, the average, steps, which): %s; the average of all %.2f of 255' % (len(worst), wrong, worst[:6], sum(w[1] for w in worst) / len(worst)))
+R.setstate(state)
+
+# An app's own programs (RuntimeShader's) by the graphics processor: asked for, made between two frames, and drawn as the core works them out; through matrices, clips and in layers.
+state = R.getstate()
+R.seed(int(os.environ.get('SEED', '7')) + 2)
+c = Canvas(1)
+first = T.t_program(1, c.c, F(0), F(0), F(W), F(H), F(90), F(80), F(50), U(0xFF000000), None)
+T.t_show(c.c, 0, 0, W, H)
+c.end()
+worst = []
+for n in range(60):
+    ops = [o for o in scene(0) if o[0] != 'm'][:4]
+    if n % 2: ops.insert(0, ('layer', R.choice((255, 160))))
+    if n % 5 == 1: ops.append(('clip', rounded(20, 20, 180, 160, 30)))
+    if n % 5 == 2: ops.append(('clip', figure()))
+    if n % 5 == 3: ops.append(('m', matrix(True)))
+    if n % 5 == 4: ops.append(('m', [1.25, 0, 3, 0, .8, 5]))
+    ops += [('program', 0, 0, W, H, R.uniform(40, 160), R.uniform(40, 140), R.uniform(10, 70), R.choice((0xFF000000, 0x90000000)), R.choice((None, [1, 0, 12, 0, 1, -7], [1.5, 0, 0, 0, 1.5, 0]))) for _ in range(2)]
+    if n % 2: ops.append(('restore',))
+    out, drawn_ = [], 1
+    for gpu in (0, 1):
+        c = Canvas(gpu)
+        for op in ops:
+            if op[0] == 'program': drawn_ &= T.t_program(gpu, c.c, *[F(v) for v in op[1:8]], U(op[8]), floats(op[9]) if op[9] else None)
+            else: getattr(c, op[0])(*op[1:])
+        out.append(c.end())
+    d = np.abs(out[0].astype(int) - out[1].astype(int)).max(axis=2)
+    worst.append((int((d > 60).sum()) if drawn_ else 99999, round(float(d.mean()), 2), n))
+worst.sort(reverse=True)
+wrong = sum(w[0] > 150 or w[1] > 1.8 for w in worst) + (first != 0) + (T.t_rings() != 0)
+bad += wrong
+print("programs of an app's own: %d scenes, %d differ; the worst (pixels far off, the average, which): %s; the average of all %.2f of 255; the first asking %d, shaders left %d" % (len(worst), wrong, worst[:5], sum(w[1] for w in worst) / len(worst), first, T.t_rings()))
+R.setstate(state)
+
 # Blurred layers, by the exact Gaussian of the canvas in memory: any radius, bounds within the canvas and all of it, edges clamped and not, one within another, under a matrix that scales.
 worst = []
 for n in range(int(os.environ.get('BLURS', '160'))):
@@ -304,6 +398,8 @@ T.t_gl_window.restype = T.t_views_window.restype = P
 ABOVE, TRANSLUCENT, OVERLAY = 1, 2, 4
 told = lambda w: tuple(T.t_window(P(w), k, i) for k, i in ((0, 0), (1, 0), (1, 1), (2, 0), (2, 1), (3, 0), (4, 0)))
 views = int(T.t_window(P(T.t_views_window()), 3, 0))
+T.t_memory.restype = C.c_int
+
 def gl(what, ok, more=''):
     global bad
     if not ok: print('  WRONG OpenGL views: %s %s' % (what, more)); bad += 1
@@ -329,6 +425,7 @@ gl('moved with the views, not before them', told(first)[1:5] == (10, 20, 80, 60)
 T.t_show(c.c, 0, 0, 0, 0)
 gl('moved', told(first)[:5] == (1, 30, 40, 100, 50), told(first))
 second = T.t_gl_window(0, 100, 50, 5, 0)
+gl('a frame in memory OpenGL ES draws on and the processor reads', T.t_memory(100, 50, 8) == 512)
 gl('another of the layer waits for its frame, of 16 bits', told(first)[0] == 1 and told(second)[0] == 0 and T.t_window(P(second), 6, 0) == 0)
 T.t_gl_shown(0, P(second))
 gl('and takes the first one\'s place', told(first)[0] == 0 and told(second)[:5] == (1, 30, 40, 100, 50), (told(first), told(second)))
@@ -452,6 +549,108 @@ T.t_page_use(0)
 bad += wrong
 print('two pages: %d, %d of them one over the other, %d differ from the pages drawn among the views' % (n + 1, over_each_other, wrong))
 
+# Frame after frame of a window with a page in it, each drawn in the part that changed, as the views are: what is on the screen is the views' picture as it is now, whether a frame was shown or
+# left out because the page alone had moved on. A sign over the page comes and goes, a bar beside it grows, the page fades and moves, a key's sign is put in the corner.
+class Window(PageCanvas):
+    def now(self): return dict(sign=None, bar=20, alpha=255, at=(20, 40, 180, 160), key=0, back=0xFF908070, cut=0, behind=0xFF908070)
+    def draw(self, v, part, corners=None):
+        self.save(), T.t_clip_rect(self.g, self.c, *map(F, part)), T.t_color(self.g, self.c, U(0), 0)
+        self.color(v['back']), self.rect(0, 10, v['bar'], 20, 0xFF2040FF, 3, 0)
+        self.save(), self.rect(*v['at'], v['behind'], 3, 0)
+        if v['cut']: self.clip(rounded(*v['at'], v['cut']))
+        self.page(*v['at'], 0, v['alpha']), self.restore()
+        if v['sign']: self.rect(*v['sign'], 0xFFFFFFFF, 3, 0)
+        self.restore()
+join = lambda a, b: (min(a[0], b[0]), min(a[1], b[1]), max(a[2], b[2]), max(a[3], b[3]))
+ALL = (0, 0, W, H)
+def frames(name, steps, left_out=None):
+    """steps: what changes in each frame, the part drawn, and whether the page has a frame of its own by then"""
+    global bad
+    c = Window(1)
+    if not T.t_page_drawn(160, 120): print('  WRONG %s: no window for a page' % name); bad += 1
+    v, swaps, wrong = c.now(), 0, []
+    T.t_capsule(0), c.draw(v, ALL), T.t_show(c.c, 0, 0, W, H)
+    for n, (change, part, own) in enumerate(steps):
+        v.update(change)
+        if own: T.t_page_drawn(160, 120)
+        T.t_capsule(v['key'])
+        before = T.t_swaps()
+        c.draw(v, part), T.t_show(c.c, part[0], part[1], part[2] - part[0], part[3] - part[1])
+        swaps += T.t_swaps() - before
+        px = shown_as().astype(int)
+        back = [v['back'] >> k & 255 for k in (16, 8, 0)] + [255]
+        ref = np.full((H, W, 4), back)
+        ref[10:20, :v['bar']] = (0x20, 0x40, 0xFF, 255)
+        l, t, r, b = v['at']
+        ref[t:b, l:r] = (np.array([v['behind'] >> k & 255 for k in (16, 8, 0)] + [255]) * (255 - v['alpha']) + 127) // 255
+        far = np.abs(ref - px).max(axis=2) > 3
+        if v['cut']:                         # (the corners by themselves: the page is seen in none of the outermost pixels of them)
+            q = v['cut']
+            far[t:b, l:r] = False
+            far[t + 1:t + 4, l + 1:l + 4] = np.abs(px[t + 1:t + 4, l + 1:l + 4, :3] - [v['behind'] >> k & 255 for k in (16, 8, 0)]).max(axis=2) > 3
+        if v['sign']: l, t, r, b = v['sign']; far[t:b, l:r] = np.abs(px[t:b, l:r] - 255).max(axis=2) > 3
+        if v['key']: far[:72, W - 72:] = np.abs(px[4:8, W - 8:W - 4] - ((0, 255, 0, 255) if v['key'] == 1 else (255, 0, 0, 255))).max() > 3
+        if far.any(): wrong.append((n, int(far.sum())))
+    T.t_capsule(0), c.end(), T.t_page_gone()
+    if wrong or (left_out is not None and len(steps) - swaps != left_out):
+        print('  WRONG %s: not what the views are in frames (which, pixels) %s; %d of %d left out%s' %
+              (name, wrong[:6], len(steps) - swaps, len(steps), '' if left_out is None else ', not %d' % left_out)); bad += 1
+    return len(steps) - swaps
+PAGE, SIGN = (20, 40, 180, 160), (80, 80, 120, 120)
+page = ({}, PAGE, True)
+frames('a page that moves', [page] * 8, 8)
+frames('a page that moves, and a frame of the views before its next', [page, ({}, PAGE, False)] * 3)
+frames('a sign over a page that goes', [page, ({'sign': SIGN}, SIGN, True), page, ({'sign': None}, SIGN, True), page, page, page])
+frames('a page that fades in', [({'alpha': a}, PAGE, True) for a in (0, 60, 120, 255, 255, 255)])
+frames('a page that moves on the screen', [page, ({'at': (30, 50, 190, 170)}, (20, 40, 190, 170), True), ({}, (30, 50, 190, 170), True), ({}, (30, 50, 190, 170), True)])
+frames('a bar that grows beside it', [page, page, ({'bar': 90}, (0, 10, 90, 20), True), page, ({'bar': 150}, (0, 10, 150, 160), True), page, ({'bar': 10}, (0, 10, 150, 20), False), page])
+frames('a key pressed while a page is all of the window', [({'at': ALL}, ALL, True), ({}, ALL, True), ({'key': 1}, ALL, True), ({}, ALL, True), ({'key': 2}, ALL, True), ({'key': 0}, ALL, True), ({}, ALL, True)])
+frames('a page with round corners, what is behind them another colour', [({'cut': 24}, ALL, True), page, ({'behind': 0xFF306090}, PAGE, True), page, ({'behind': 0xFF609030}, PAGE, True), ({}, ALL, True)])
+BOTH = (0, 10, 180, 160)
+frames('a bar and a page drawn again as they were', [({}, BOTH, True)] * 6, 5)
+frames('and the bar another in between', [({}, BOTH, True), ({}, BOTH, True), ({'bar': 60}, BOTH, True), ({}, BOTH, True), ({'bar': 20}, BOTH, False), ({}, BOTH, False)], 3)
+# What a frame draws told by more than its calls: a bitmap written into since, a gradient of other colours that lies where the last one lay, another matrix; and the same once more is left out.
+c = Canvas(1)
+def again(what, shown, *ops):
+    global bad
+    before = T.t_swaps()
+    T.t_save(1, c.c), T.t_clip_rect(1, c.c, F(0), F(0), F(W), F(H)), T.t_color(1, c.c, U(0), 0)
+    for op in ops: getattr(c, op[0])(*op[1:])
+    T.t_restore(1, c.c), T.t_show(c.c, 0, 0, W, H)
+    if (T.t_swaps() - before == 1) != shown: print('  WRONG a frame is %sshown: %s' % ('not ' if shown else '', what)); bad += 1
+back, im = ('color', 0xFF908070), np.full((20, 20, 4), 255, np.uint8)
+put = lambda id: ('bitmap', im, id, [0, 0, 20, 20], [30, 30, 90, 90], 0xFF000000, False)
+again('the first', True, back, put(900))
+again('the same', False, back, put(900))
+again('another bitmap', True, back, put(901))
+again('the same again', False, back, put(901))
+for k in range(3): again('a gradient made anew', True, back, ('rect', 10, 10, 90, 60, 0xFF000000, 3, 1))
+again('a colour', True, back, ('rect', 10, 10, 90, 60, 0xFF102030, 3, 0))
+again('the same colour', False, back, ('rect', 10, 10, 90, 60, 0xFF102030, 3, 0))
+again('another colour', True, back, ('rect', 10, 10, 90, 60, 0xFF102031, 3, 0))
+again('moved by the matrix', True, back, ('m', [1, 0, 1, 0, 1, 0]), ('rect', 10, 10, 90, 60, 0xFF102031, 3, 0))
+c.end()
+kept = steps = 0
+for n in range(int(os.environ.get('WINDOWS', '60'))):
+    v, some = Window.now(None), []
+    for _ in range(24):
+        old, what = dict(v), R.randrange(12)
+        change, part = {}, v['at']
+        if what == 0: change, part = {'sign': None if v['sign'] else (60, 70, 100, 110)}, (60, 70, 100, 110)
+        if what == 1: change = {'bar': R.randrange(1, 180)}; part = (0, 10, max(v['bar'], change['bar']), 20)
+        if what == 2: change = {'alpha': R.choice((255, 255, 128))}
+        if what == 3: change = {'at': R.choice((PAGE, (30, 50, 190, 170), (20, 40, 180, 100)))}; part = join(v['at'], change['at'])
+        if what == 4: change, part = {'key': R.randrange(3)}, ALL
+        if what == 5: change, part = {'back': 0xFF000000 | R.randrange(1 << 24)}, ALL
+        if what == 6: part = join(v['at'], (50, 60, 90, 90))
+        if what == 7: part = (50, 60, 90, 90)
+        if what == 8: change = {'behind': 0xFF000000 | R.randrange(1 << 24)}
+        v.update(change)
+        some.append((change, part, R.random() < 0.8))
+    kept += frames('any frames, %d' % n, some)
+    steps += len(some)
+print('frames of a window with a page in it: %d, %d of them left out' % (steps, kept))
+
 
 def drawn(*ops):
     c = Canvas(1)
@@ -478,6 +677,25 @@ inner = drawn(('clip', rounded(10, 10, 190, 170, 40)), ('save',), ('clip', top),
 check('one within another, and the outer one after it', 25 < between(inner[20:52, 20:52]).sum() < 90 and inner[95, 100, 0] == 0 and inner[95, 5, 0] == 90 and inner[95, 12, 0] == 0)
 layered = drawn(('clip', top), ('layer', 255), ('color', 0xFFFFFFFF), ('restore',))
 check('a layer put on through it is cut once', np.abs(layered.astype(int) - one).max() <= 2)
+# What Shift and Alt are at, in the corner of the window: ours, and the phone's own picture, which is another size, once it is there (capsule.c); and gone with the state.
+c = Canvas(1)
+def corner():
+    T.t_show(c.c, 0, 0, W, H)
+    px = np.zeros((H, W, 4), np.uint8)
+    T.t_shown(px.ctypes.data_as(P), W, H)
+    return px[::-1]
+T.t_capsule(0)
+bare = corner().copy()
+T.t_capsule(1)
+ours = (corner() != bare).any(axis=2).copy()
+T.t_capsule_phone()
+phones = (corner() != bare).any(axis=2).copy()
+T.t_capsule(0)
+gone = (corner() != bare).any()
+c.end()
+check('the sign of Shift in the corner, 72 x 72', ours[:72, W - 72:].all() and ours.sum() == 72 * 72)
+check("the phone's own once it is read, 74 x 84", phones[:84, W - 74:].all() and phones.sum() == 74 * 84)
+check('and gone with it', not gone)
 said = T.t_said().decode()
 if 'not compiled' in said or 'not made' in said: print(said); bad += 1
 print('all right' if not bad else '%d WRONG' % bad)

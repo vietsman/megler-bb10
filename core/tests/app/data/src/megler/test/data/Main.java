@@ -3660,6 +3660,7 @@ public class Main extends Activity {
         visibilityAggregated();
         visibilityHeard();
         keyboardVisible();
+        opusSound();
         visibilityScrap();
         addViewParams();
         cleanupLayoutState();
@@ -3950,8 +3951,76 @@ public class Main extends Activity {
             boolean fits = ok.isShown() && ok.getHeight() > 0 && at[1] >= 0 && at[1] + ok.getHeight() <= screen && decor.getHeight() <= screen;
             Log.i("DataTest", "dialog-tall " + (fits ? "ok" : "FAILED") + " button=" + at[1] + "+" + ok.getHeight() + " screen=" + screen + " dialog=" + decor.getHeight());
             dialog.dismiss();
-            wrapDialog();
+            typedWithoutFlag();
         }, 500);
+    }
+
+    /**
+     * A window whose flag FLAG_ALT_FOCUSABLE_IM goes while it has the focus is typed to from then on, by the field that has its own focus, and the keyboard comes for that. As Telegram's page for the
+     * password after those of the number and the code, which have digits of the app's own and the flag: here the focus goes to another window and back with the flag on, and to the second field.
+     */
+    private void typedWithoutFlag() {
+        final android.view.inputmethod.InputMethodManager imm = (android.view.inputmethod.InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+        final android.widget.EditText[] f = { new android.widget.EditText(this), new android.widget.EditText(this) };
+        final android.app.Dialog d = new android.app.Dialog(this), over = new android.app.Dialog(this);
+        final StringBuilder s = new StringBuilder();
+        final int flag = android.view.WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM;
+        final android.widget.LinearLayout all = new android.widget.LinearLayout(this);
+        for (android.widget.EditText e : f) all.addView(e, 200, 80);
+        d.setContentView(all);
+        over.setContentView(new android.view.View(this));
+        final java.util.ArrayDeque<Runnable> turns = new java.util.ArrayDeque<>(Arrays.<Runnable>asList(
+            () -> { d.show(); f[0].requestFocus(); },
+            () -> { s.append(imm.isActive(f[0]) ? '+' : '-'); d.getWindow().addFlags(flag); },
+            over::show,
+            over::dismiss,
+            () -> f[1].requestFocus(),
+            () -> { s.append(imm.isActive(f[1]) ? '+' : '-').append(imm.showSoftInput(f[1], 0) ? '+' : '-'); d.getWindow().clearFlags(flag); },
+            () -> s.append(imm.isActive(f[1]) ? '+' : '-').append(imm.isActive(f[0]) ? '+' : '-').append(imm.showSoftInput(f[1], 0) ? '+' : '-').append(f[1].hasWindowFocus() ? '+' : '-'),
+            () -> { imm.hideSoftInputFromWindow(f[1].getWindowToken(), 0); d.dismiss(); }));
+        final android.os.Handler h = new android.os.Handler();
+        h.post(new Runnable() {
+            @Override public void run() {
+                turns.poll().run();
+                if (!turns.isEmpty()) { h.postDelayed(this, 150); return; }
+                Log.i("DataTest", "typed-without-flag " + ("+--+-++".contentEquals(s) ? "ok " : "FAILED ") + s);
+                surfaceAnew();
+            }
+        });
+    }
+
+    /**
+     * A SurfaceView is drawn again for each surface EGL makes on it, not for the first alone: it says where its frames go as it is drawn, and the place is forgotten with a surface that is destroyed.
+     * Kodi destroys its first at once and makes another, which had no place then: its frames were nowhere on the screen.
+     */
+    private void surfaceAnew() {
+        final int[] drawn = { 0 };
+        final android.app.Dialog d = new android.app.Dialog(this);
+        final android.view.SurfaceView view = new android.view.SurfaceView(this) {
+            @Override protected void onDraw(android.graphics.Canvas c) { super.onDraw(c); drawn[0]++; }
+        };
+        final StringBuilder s = new StringBuilder();
+        final Runnable made = () -> {
+            drawn[0] = 0;
+            try { android.view.SurfaceView.class.getMethod("meglerSetGL", boolean.class).invoke(view, true); } catch (ReflectiveOperationException e) { s.append(e); }
+        };
+        d.setContentView(view, new android.view.ViewGroup.LayoutParams(200, 200));
+        final java.util.ArrayDeque<Runnable> turns = new java.util.ArrayDeque<>(Arrays.<Runnable>asList(
+            d::show,
+            () -> { drawn[0] = 0; },
+            () -> { s.append(drawn[0] == 0 ? '+' : '-'); made.run(); },
+            () -> { s.append(drawn[0] > 0 ? '+' : '-'); made.run(); },
+            () -> { s.append(drawn[0] > 0 ? '+' : '-'); drawn[0] = 0; },
+            () -> { s.append(drawn[0] == 0 ? '+' : '-'); d.dismiss(); }));
+        final android.os.Handler h = new android.os.Handler();
+        h.post(new Runnable() {
+            @Override public void run() {
+                turns.poll().run();
+                if (!turns.isEmpty()) { h.postDelayed(this, 200); return; }
+                Log.i("DataTest", "surface-anew " + ("++++".contentEquals(s) ? "ok " : "FAILED ") + s);
+                wrapDialog();
+            }
+        });
     }
 
     /**
@@ -7414,7 +7483,7 @@ public class Main extends Activity {
 
     /**
      * The decoders an app can have: those the shell has, which under the test runner is its stand-in's H.264, AAC and MP3
-     * and not H.265 (core/tests/mg_codec_standin.c), and those of plain sound, the telephone's and FLAC, which are
+     * and not H.265 (core/tests/mg_codec_standin.c), and those of plain sound, the telephone's, FLAC, Opus, VP9 and VP8, which are
      * Megler's own. They are listed every way the list is asked for, one is found for a
      * film's format, one is made by its type, and asking for H.265 is the IOException Android throws when there is none.
      * Each is there by a name of before Android 10 too, an alias right behind it, and is made by that as well: ijkplayer takes no
@@ -7458,9 +7527,9 @@ public class Main extends Activity {
                 hevc = "IOException";
             }
             detail = "count=" + count + " " + names + "aliases " + aliases + "right behind " + behind + ", " + byAlias + "; avc=" + found + " create=" + made + " hevc=" + hevc;
-            return count == 22 && behind && "OMX.megler.avc.decoder is c2.megler.avc.decoder".equals(byAlias)
-                    && ("OMX.megler.avc.decoder OMX.google.vp9.decoder OMX.google.vp8.decoder OMX.megler.aac.decoder OMX.megler.mp3.decoder OMX.megler.raw.decoder "
-                    + "OMX.megler.g711.alaw.decoder OMX.megler.g711.mlaw.decoder OMX.megler.flac.decoder OMX.google.aac.encoder OMX.megler.avc.encoder ").equals(aliases.toString()) && ("c2.megler.avc.decoder c2.android.vp9.decoder c2.android.vp8.decoder c2.megler.aac.decoder c2.megler.mp3.decoder c2.megler.raw.decoder "
+            return count == 24 && behind && "OMX.megler.avc.decoder is c2.megler.avc.decoder".equals(byAlias)
+                    && ("OMX.megler.avc.decoder OMX.google.vp9.decoder OMX.google.vp8.decoder OMX.megler.aac.decoder OMX.megler.mp3.decoder OMX.google.opus.decoder OMX.megler.raw.decoder "
+                    + "OMX.megler.g711.alaw.decoder OMX.megler.g711.mlaw.decoder OMX.megler.flac.decoder OMX.google.aac.encoder OMX.megler.avc.encoder ").equals(aliases.toString()) && ("c2.megler.avc.decoder c2.android.vp9.decoder c2.android.vp8.decoder c2.megler.aac.decoder c2.megler.mp3.decoder c2.android.opus.decoder c2.megler.raw.decoder "
                     + "c2.megler.g711.alaw.decoder c2.megler.g711.mlaw.decoder c2.megler.flac.decoder c2.android.aac.encoder c2.megler.avc.encoder ").equals(names.toString()) && "c2.megler.avc.decoder".equals(found)
                     && "made".equals(made) && "IOException".equals(hevc);
         });
@@ -8995,6 +9064,23 @@ public class Main extends Activity {
         @Override public int onStartCommand(android.content.Intent i, int flags, int id) { life.add("start"); return START_NOT_STICKY; }
         @Override public void onDestroy() { life.add("destroyed"); }
     }
+    /** A service that binds itself as it is first bound, by the application's context, and so stays: the way of Alibaba's push library (ACCS). */
+    public static final class Keeps extends android.app.Service {
+        static boolean bound;
+        static final android.content.ServiceConnection own = new android.content.ServiceConnection() {
+            @Override public void onServiceConnected(android.content.ComponentName n, android.os.IBinder b) { Lived.life.add("own"); }
+            @Override public void onServiceDisconnected(android.content.ComponentName n) { Lived.life.add("own gone"); }
+        };
+        @Override public android.os.IBinder onBind(android.content.Intent i) {
+            Lived.life.add("kept bind");
+            if (!bound) {
+                bound = true;
+                getApplicationContext().bindService(new android.content.Intent(this, getClass()), own, 1);
+            }
+            return new android.os.Messenger(new android.os.Handler()).getBinder();
+        }
+        @Override public void onDestroy() { Lived.life.add("kept destroyed"); }
+    }
     /** A connection that writes down what it hears, and on which thread. */
     private static final class Hearing implements android.content.ServiceConnection {
         final StringBuffer heard = new StringBuffer();
@@ -9080,6 +9166,17 @@ public class Main extends Activity {
                 was = lived();
                 check.accept("executor-gone:" + was, "unbind one, destroyed".equals(was));
                 own.shutdown();
+                // (Let go of in onServiceConnected itself, as that library does with each of its intents.)
+                final android.content.Intent keeps = new android.content.Intent("megler.test.data.COMMAND").setClassName(getPackageName(), Keeps.class.getName());
+                getApplicationContext().bindService(keeps, new android.content.ServiceConnection() {
+                    @Override public void onServiceConnected(android.content.ComponentName n, android.os.IBinder b) { getApplicationContext().unbindService(this); }
+                    @Override public void onServiceDisconnected(android.content.ComponentName n) { }
+                }, 17);
+                was = lived();
+                check.accept("keeps-itself:" + was, was.contains("own") && !was.contains("destroyed"));
+                unbindService(Keeps.own);
+                was = lived();
+                check.accept("keeps-no-more:" + was, was.contains("kept destroyed"));
                 Log.i("DataTest", "service-bindings-lived " + (wrong.length() == 0 ? "ok" : "FAILED" + wrong));
             }, "service-binder").start();
             return true;
@@ -10461,7 +10558,7 @@ public class Main extends Activity {
         });
         step("touch-uncopied", () -> {
             detail = Fingers.down(this);
-            return "true true 42.040.0; 0:19/13 34, 2:27/23 42 after 25; 0:5.0/5.0 5.0, 3:6.0/6.0 6.0 | 2 2; 1true 39 38 106.0".equals(detail);
+            return "true true 42.040.0; 0:19/13 34, 2:27/23 42 after 25; 3:0.0/0.0 0.0, 0:5.0/5.0 5.0, 3:6.0/6.0 6.0 | 2 2; 1true 39 38 106.0".equals(detail);
         });
         step("codec-no-surface", () -> {
             Stream s = Stream.read(getAssets(), "avc.mgau"), a = Stream.read(getAssets(), "aac.mgau");
@@ -11124,6 +11221,32 @@ public class Main extends Activity {
             return out.ended && out.blocks == s.samples.size() && out.pcm == s.samples.size() * 2048L * 2 * 2 && before.formats == 1 && out.formats == 0
                     && before.format.getInteger(android.media.MediaFormat.KEY_SAMPLE_RATE) == 44100
                     && before.format.getInteger(android.media.MediaFormat.KEY_CHANNEL_COUNT) == 2 && out.rms() > 1000;
+        });
+        /*
+         * What of a TextureView has it drawn again, by the app's own invalidate(): not setOpaque() before it has a texture, nor where nothing changes, nor a transform. Telegram's view of a video
+         * message's camera sets it opaque in its constructor, and its invalidate() looks at what is made after that: a NullPointerException ended Telegram as a round video message was begun.
+         */
+        step("textureview-looks", () -> {
+            final int[] asked = new int[1];
+            final class Looks extends android.view.TextureView {
+                private int[] made;
+                Looks(android.content.Context c) {
+                    super(c);
+                    setOpaque(false);
+                    setTransform(new android.graphics.Matrix());
+                    made = asked;
+                }
+                @Override public void invalidate() { super.invalidate(); if (made == null) asked[0] = -100; else made[0]++; }
+            }
+            final Looks v = new Looks(this);
+            final int born = asked[0];
+            v.setOpaque(false);
+            v.setTransform(null);
+            v.setOpaque(true);
+            final boolean opaque = v.isOpaque();
+            v.setLayerPaint(null);
+            detail = "in the constructor " + born + ", after it " + asked[0] + ", opaque " + opaque;
+            return born == 0 && asked[0] == 0 && opaque;
         });
         /*
          * A TextureView whose listener keeps its texture when it is detached (onSurfaceTextureDestroyed answers false), as
@@ -12353,6 +12476,65 @@ public class Main extends Activity {
             String back = tiles(pm.queryIntentActivities(tile, 0));
             detail = "first=" + first + " turned=" + turned + " all=" + all + " back=" + back;
             return "TileOn".equals(first) && "TileOff".equals(turned) && "TileConfigured TileOff TileOn".equals(all) && "TileOn".equals(back);
+        });
+        // Google Play services' code, which runs in an app's process, turns components of its own on through the app's package manager; another app's are not to be changed.
+        step("component-state-google", () -> {
+            android.content.pm.PackageManager pm = getPackageManager();
+            android.content.ComponentName module = new android.content.ComponentName("com.google.android.gms", "megler.test.Module");
+            pm.setComponentEnabledSetting(module, android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_ENABLED, android.content.pm.PackageManager.DONT_KILL_APP);
+            int on = pm.getComponentEnabledSetting(module);
+            pm.setComponentEnabledSetting(module, android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_DEFAULT, android.content.pm.PackageManager.DONT_KILL_APP);
+            int back = pm.getComponentEnabledSetting(module);
+            String other = "changed";
+            try { pm.setComponentEnabledSetting(new android.content.ComponentName("com.example.other", "com.example.other.Main"), android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_DISABLED, 0); }
+            catch (SecurityException e) { other = "refused"; }
+            detail = "on=" + on + " back=" + back + " other=" + other;
+            return on == 1 && back == 0 && "refused".equals(other);
+        });
+        // Two downloads taken away in one call, which DownloadManager names as "(_id = ? OR _id = ? )".
+        step("downloads-removed", () -> {
+            android.app.DownloadManager dm = (android.app.DownloadManager) getSystemService(DOWNLOAD_SERVICE);
+            long[] ids = new long[3];
+            for (int i = 0; i < ids.length; i++) {
+                android.content.ContentValues v = new android.content.ContentValues();
+                v.put("uri", "non-dwnldmngr-download-dont-retry2download");
+                v.put("destination", 6);
+                v.put("_data", new File(getCacheDir(), "no-such-download-" + i).getPath());
+                ids[i] = android.content.ContentUris.parseId(getContentResolver().insert(android.net.Uri.parse("content://downloads/my_downloads"), v));
+            }
+            int removed = dm.remove(ids[0], ids[1]), left;
+            try (Cursor c = dm.query(new android.app.DownloadManager.Query().setFilterById(ids))) { left = c.getCount(); }
+            int last = dm.remove(ids[2]);
+            detail = "removed=" + removed + " left=" + left + " last=" + last;
+            return removed == 2 && left == 1 && last == 1;
+        });
+        // A picture the app wrote itself and names by its path (_data), with no storage permission in the first run: it is indexed as the app's. And the time it was taken, said as it is given another name, stays as said.
+        step("media-own-file", () -> {
+            final long mark = System.currentTimeMillis();   // (a name no other run has)
+            File pictures = new File(android.os.Environment.getExternalStorageDirectory(), "Pictures"), file = new File(pictures, "megler-own-file-" + mark + ".png");
+            pictures.mkdirs();
+            try (java.io.FileOutputStream out = new java.io.FileOutputStream(file)) { out.write(new byte[] { 1, 2, 3 }); }
+            final long taken = 1000000000000L;
+            android.net.Uri row = null;
+            try {
+                android.content.ContentValues v = new android.content.ContentValues();
+                v.put("_data", file.getPath());
+                v.put("mime_type", "image/png");
+                row = getContentResolver().insert(android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI, v);
+                v.clear();
+                v.put("_display_name", "megler-own-file-named-" + mark + ".png");
+                v.put("datetaken", taken);
+                int updated = getContentResolver().update(row, v, null, null);
+                String said = "none";
+                try (Cursor c = getContentResolver().query(row, new String[] { "_display_name", "datetaken", "owner_package_name" }, null, null, null)) {
+                    if (c != null && c.moveToFirst()) said = c.getString(0) + "|" + c.getLong(1) + "|" + c.getString(2);
+                }
+                detail = "row=" + row + " updated=" + updated + " " + said;
+                return updated == 1 && said.equals("megler-own-file-named-" + mark + ".png|" + taken + "|" + getPackageName());
+            } finally {
+                if (row != null) getContentResolver().delete(row, null, null);
+                file.delete();
+            }
         });
     }
 
@@ -14387,6 +14569,65 @@ public class Main extends Activity {
                 .append('/').append(((android.view.WindowInsets) w).getSystemWindowInsetBottom()).append(' ');
             detail = s + "the same " + up.inset(0, 0, 0, 300).equals(away.inset(0, 0, 0, 30));
             return detail.equals("+300/300 +0/0 +300/0 +0/0 +300/300 +0/30 +0/0 +300/0 +300/30 +270/0 -0/30 -0/0 -300/0 -300/30 -0/0 the same false");
+        });
+    }
+
+    /**
+     * Opus as an app has Android decode it (Telegram's voice notes): a file of two seconds of 440 Hz in one channel, its packets by MediaExtractor, through the decoder that MediaCodecList has for it. Of the
+     * sound: how long it is, less the codec's delay of 312 frames at its start; how often it crosses nought from below, 440 times a second; and a flush, after which 80 ms are left out.
+     */
+    private void opusSound() {
+        step("codec-opus", () -> {
+            final java.io.File file = new java.io.File(getCacheDir(), "voice.opus");
+            try (java.io.InputStream in = getAssets().open("voice.opus"); java.io.FileOutputStream out = new java.io.FileOutputStream(file)) {
+                final byte[] b = new byte[65536];
+                for (int n; (n = in.read(b)) > 0; ) out.write(b, 0, n);
+            }
+            final android.media.MediaExtractor x = new android.media.MediaExtractor();
+            x.setDataSource(file.getPath());
+            final android.media.MediaFormat f = x.getTrackFormat(0);
+            x.selectTrack(0);
+            final android.media.MediaCodec c = android.media.MediaCodec.createByCodecName(new android.media.MediaCodecList(android.media.MediaCodecList.REGULAR_CODECS).findDecoderForFormat(f));
+            c.configure(f, null, null, 0);
+            c.start();
+            final StringBuilder s = new StringBuilder(f.getString(android.media.MediaFormat.KEY_MIME) + ' ');
+            for (int turn = 0; turn < 2; turn++) {
+                final android.media.MediaCodec.BufferInfo info = new android.media.MediaCodec.BufferInfo();
+                int frames = 0, ups = 0, last = 0, loud = 0, packets = 0;
+                long first = -1;
+                boolean given = false;
+                for (int k = 0; k < 2000; k++) {
+                    final int in = given ? -1 : c.dequeueInputBuffer(10000);
+                    if (in >= 0) {
+                        int n = x.readSampleData(c.getInputBuffer(in), 0);
+                        if (turn == 1 && packets == 10) n = -1;
+                        given = n < 0;
+                        c.queueInputBuffer(in, 0, Math.max(n, 0), Math.max(x.getSampleTime(), 0), given ? android.media.MediaCodec.BUFFER_FLAG_END_OF_STREAM : 0);
+                        if (!given) { x.advance(); packets++; }
+                    }
+                    final int at = c.dequeueOutputBuffer(info, 10000);
+                    if (at < 0) continue;
+                    final java.nio.ShortBuffer pcm = c.getOutputBuffer(at).order(java.nio.ByteOrder.nativeOrder()).asShortBuffer();
+                    if (first < 0 && info.size > 0) first = info.presentationTimeUs;
+                    for (int i = 0; i < info.size / 2; i++, frames++) {
+                        final int v = pcm.get(i);
+                        if (last < 0 && v >= 0) ups++;
+                        last = v;
+                        loud = Math.max(loud, v);
+                    }
+                    c.releaseOutputBuffer(at, false);
+                    if ((info.flags & android.media.MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break;
+                }
+                final android.media.MediaFormat o = c.getOutputFormat();
+                s.append(o.getInteger(android.media.MediaFormat.KEY_SAMPLE_RATE)).append('x').append(o.getInteger(android.media.MediaFormat.KEY_CHANNEL_COUNT)).append(' ').append(packets).append("p ").append(frames)
+                    .append("f ").append(Math.round(ups * 48000f / frames)).append(loud > 4000 && loud < 12000 ? "Hz " : "Hz, as loud as " + loud + ' ');
+                if (turn == 0) { x.seekTo(500000, android.media.MediaExtractor.SEEK_TO_PREVIOUS_SYNC); c.flush(); } else s.append(first >= 500000 && first < 600000 ? "from there" : "from " + first);
+            }
+            c.release();
+            x.release();
+            detail = s.toString();
+            // (101 packets of 960 less 312; and the tone over all of it, whose last packet is mostly silence.)
+            return detail.matches("audio/opus 48000x1 101p 96648f 43[789]Hz 48000x1 10p 5760f 44\\dHz from there");
         });
     }
 
@@ -22226,6 +22467,9 @@ public class Main extends Activity {
         step("film-muxed", () -> { final Stream s = Stream.read(getAssets(), "avc.mgau"); return (detail = Films.muxed(this, s.width, s.height, s.csd, s.samples, s.times)).isEmpty(); });
         step("sounds-read", () -> (detail = Films.sounds(this)).isEmpty());
         step("sounds-decoded", () -> (detail = Films.decoded(this)).isEmpty());
+        step("opus-decoded", () -> (detail = OpusSteps.decoded(this)).isEmpty());
+        step("opus-found", () -> (detail = OpusSteps.found(this)).isEmpty());
+        step("opus-played", () -> (detail = OpusSteps.played(this)).isEmpty());
         step("photos-told", () -> (detail = Photos.all(this)).isEmpty());
         step("scripts-run", () -> (detail = Scripts.all(this)).isEmpty());
     }

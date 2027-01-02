@@ -25,6 +25,17 @@ int fetch_part(fetch_parts *s, long long from, long long last, fetch_sink add, v
 int fetch_parts_requests(const fetch_parts *s);
 void fetch_parts_close(fetch_parts *s);
 
+/*
+ * A TLS connection for something else than HTTP (megler-push), its server's certificate looked at as above. NULL: none, and `why` says why. fetch_tls_read waits `wait_ms` at the most:
+ * how many bytes came, 0 none in that time, -1 the connection is over. fetch_tls_write: all of them, or false. fetch_tls_break: whoever waits in it on another thread hears that it is over.
+ */
+typedef struct fetch_tls fetch_tls;
+fetch_tls *fetch_tls_open(const char *host, const char *port, const char *authorities, char *why, size_t why_cap);
+int fetch_tls_read(fetch_tls *c, void *p, size_t n, int wait_ms);
+bool fetch_tls_write(fetch_tls *c, const void *p, size_t n);
+void fetch_tls_break(fetch_tls *c);
+void fetch_tls_close(fetch_tls *c);
+
 /* A SHA-256 (free()), and its text. */
 typedef struct fetch_sum fetch_sum;
 fetch_sum *fetch_sum_new(void);

@@ -39,7 +39,8 @@ class Library : public QObject {
 public:
     explicit Library(QObject *parent = 0);
 
-    QVariantList apps() const { return m_apps; }
+    /* The library's apps, and Android's Settings where they are not among them (reload). */
+    QVariantList apps() const { return m_shown; }
     int appsRevision() const { return m_appsRevision; }     /* another number whenever anything of them is other */
     /* What the library is doing; and while it does nothing else, whose code is being compiled (Compile.cpp). */
     QString status() const { return !m_status.isEmpty() ? m_status : otaRuns() ? m_otaState : compileStatus(); }
@@ -49,6 +50,7 @@ public:
     /* A newer Megler is being downloaded. */
     bool otaRuns() const { return m_otaProc != 0 && m_otaTimer != 0 && m_otaTimer->isActive(); }
     QString version() const;
+    void tellVersion();
 
     /* Texts: the W10M shell's (strings/<language>.json) with BB10's own over them (strings/bb10.<language>.json). */
     Q_INVOKABLE QString t(const QString &key) const;
@@ -59,6 +61,8 @@ public:
     Q_INVOKABLE void refresh();
     Q_INVOKABLE void addFile(const QString &path);
     Q_INVOKABLE void installHome(const QString &package);
+    /* An app that Megler brings and the library has not (`brought` in the list): taken in and put on the home screen. */
+    Q_INVOKABLE void installBrought(const QString &package);
     Q_INVOKABLE void open(const QString &package);
     Q_INVOKABLE void uninstall(const QString &package);
     Q_INVOKABLE void remove(const QString &package);
@@ -125,6 +129,10 @@ public:
     /* In the Background ("run" or "rest", megler.background and app.<package>.background): set, and the apps on the home
      * screen whose BAR was made the other way made again (a resting app's BAR asks no run_when_backgrounded). */
     Q_INVOKABLE void setBackground(const QString &package, const QString &value);
+    /* The notifications of closed apps: ClosedApps.cpp. */
+    Q_INVOKABLE void setPush(bool on);
+    Q_INVOKABLE QString pushState() const;
+    Q_INVOKABLE void setHub(bool on);
     /* The phone's text messages and calls for an app (app.<package>.phone, "on" or nothing): whether its APK asks Android for any; and given or not, its BAR made again. */
     Q_INVOKABLE bool phoneWanted(const QString &package) const;
     Q_INVOKABLE void setPhone(const QString &package, bool on);
@@ -166,6 +174,8 @@ private slots:
     void onInvoked();
     void onInvokedWith(const bb::system::InvokeRequest &request);
     void onUninstallAnswered(bb::system::SystemUiResult::Type result);
+    void onPushAnswered(bb::system::SystemUiResult::Type result);
+    void pushAsked();
     void onReleases(int code, QProcess::ExitStatus status);
     void onOtaSays();
     void onOtaProgress();
@@ -197,7 +207,9 @@ private:
     void askUninstall(const QString &package, const QString &by);
     QString stepText(const QString &line) const;
 
-    QVariantList m_apps;
+    QVariantList m_apps, m_shown;                    /* what is in the library; and that with what Megler brings and is not */
+    QVariantMap described(const QString &package);
+    QStringList m_broughtWanted;                     /* apps of Megler's own on their way to the home screen (installBrought) */
     int m_appsRevision;
     QHash<QString, QPair<QString, QVariantMap> > m_described;      /* what each APK was read to be, and of which file that is */
     QString m_status, m_language, m_out, m_error, m_lastDone;
@@ -281,6 +293,10 @@ private:
     void readCompile(int which);
     QStringList m_toCompile, m_notCompiled;
     bool m_compileReady;
+    bool m_pushLooked;
+    void pushLook();
+    void pushBegin();
+    void pushInvoke();
     class QTimer *m_compileTimer;
     /* While an app is in front of its user nothing is compiled, but for the app that this one asked to have installed: which app each was asked for by. */
     class QTimer *m_compileWait;

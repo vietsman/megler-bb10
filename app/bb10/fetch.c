@@ -40,7 +40,9 @@
 
 void player_log(const char *fmt, ...);
 
+#ifndef AUTHORITIES
 #define AUTHORITIES "/accounts/1000/shared/misc/megler/android/etc/security/cacerts"
+#endif
 #ifndef FETCH_WAITS_S
 #define FETCH_WAITS_S 45           /* how long the server may say nothing */
 #endif
@@ -280,6 +282,7 @@ static int tls_write(tls_conn *c, const void *p, size_t n)
 }
 static int tls_read(tls_conn *c, void *p, size_t n) { return br_sslio_read(&c->io, p, n); }
 static int tls_error(tls_conn *c) { return br_ssl_engine_last_error(&c->sc.eng); }
+static bool tls_has(tls_conn *c) { return (br_ssl_engine_current_state(&c->sc.eng) & BR_SSL_RECVAPP) != 0; }
 static bool tls_ended(tls_conn *c) { return br_ssl_engine_current_state(&c->sc.eng) == BR_SSL_CLOSED && tls_error(c) == BR_ERR_OK; }
 static void tls_close(tls_conn *c)
 {
@@ -354,6 +357,7 @@ static tls_conn *tls_open(const char *host, int fd)
 }
 static int tls_write(tls_conn *c, const void *p, size_t n) { return c->up && SSL_write(c->ssl, p, (int)n) == (int)n ? (int)n : -1; }
 static int tls_read(tls_conn *c, void *p, size_t n) { return SSL_read(c->ssl, p, (int)n); }
+static bool tls_has(tls_conn *c) { return SSL_pending(c->ssl) > 0; }
 static bool tls_ended(tls_conn *c) { return (SSL_get_shutdown(c->ssl) & SSL_RECEIVED_SHUTDOWN) != 0; }
 static void tls_why(tls_conn *c, char *out, size_t cap)
 {
@@ -921,4 +925,59 @@ uint64_t fetch_sum_first(const void *p, size_t n)
     sum_end(&s, is);
     for (i = 0; i < 8; i++) first |= (uint64_t)is[i] << (8 * i);
     return first;
+}
+
+/* ----------------------------------------------------------------------------------------- a connection for anything else */
+
+struct fetch_tls { tls_conn *c; int fd; };
+
+fetch_tls *fetch_tls_open(const char *host, const char *port, const char *authorities, char *why, size_t why_cap)
+{
+    static int turn;
+    fetch_tls *t;
+    int fd;
+    load_anchors(authorities ? authorities : AUTHORITIES);
+    fd = tcp_connect(host, port, turn++);
+    if (fd < 0) {
+        snprintf(why, why_cap, "%s:%s is not reached", host, port);
+        return NULL;
+    }
+    t = (fetch_tls *)calloc(1, sizeof(*t));
+    if (t) t->c = tls_open(host, fd);
+    if (!t || !t->c) {
+        snprintf(why, why_cap, "no memory");
+        close(fd);
+        free(t);
+        return NULL;
+    }
+    t->fd = fd;
+    return t;
+}
+
+int fetch_tls_read(fetch_tls *t, void *p, size_t n, int wait_ms)
+{
+    int r;
+    if (!tls_has(t->c)) {
+        struct timeval tv;
+        fd_set s;
+        tv.tv_sec = wait_ms / 1000;
+        tv.tv_usec = wait_ms % 1000 * 1000;
+        FD_ZERO(&s);
+        FD_SET(t->fd, &s);
+        r = select(t->fd + 1, &s, NULL, NULL, &tv);
+        if (r == 0 || (r < 0 && errno == EINTR)) return 0;
+        if (r < 0) return -1;
+    }
+    r = tls_read(t->c, p, n);
+    return r > 0 ? r : -1;
+}
+
+bool fetch_tls_write(fetch_tls *t, const void *p, size_t n) { return tls_write(t->c, p, n) == (int)n; }
+void fetch_tls_break(fetch_tls *t) { shutdown(t->fd, SHUT_RDWR); }
+
+void fetch_tls_close(fetch_tls *t)
+{
+    if (!t) return;
+    tls_close(t->c);
+    free(t);
 }

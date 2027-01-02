@@ -2,7 +2,7 @@
  * Where a thread of another process is, from outside: its registers and the words of its stack that point into code, each with the file they are of and the place in
  * it, some times over. For a thread that keeps the processors from the others of its process, so that the process cannot say anything of itself.
  *
- *   stackof <the program's name or its pid> <a part of the thread's name, or its tid> [how many times, 5] [ms between, 100] [KB of the stack, 24]
+ *   stackof <the program's name or its pid> <a part of the thread's name, or its tid> [how many times, 5] [ms between, 100] [KB of the stack, 24] [a part of a file's name: all words into it, for ARM code whose pages are not said to be run]
  */
 #include <devctl.h>
 #include <dirent.h>
@@ -122,8 +122,8 @@ int main(int argc, char **argv)
         if (devctl(fd, DCMD_PROC_STOP, &st, sizeof(st), 0) != EOK) { printf("not stopped: %s\n", strerror(errno)); return 1; }
         if (devctl(fd, DCMD_PROC_CURTHREAD, &t, sizeof(t), 0) == EOK && devctl(fd, DCMD_PROC_GETGREG, &g, sizeof(g), 0) == EOK) {
             const unsigned sp = g.arm.gpr[13];
-            for (got = 0; got < kb * 1024; got += 1024) {
-                if (lseek(fd, (off_t)(sp + got), SEEK_SET) < 0 || read(fd, (char *)w + got, 1024) != 1024) break;
+            for (got = 0; got < kb * 1024; got += 64) {
+                if (lseek(fd, (off_t)(sp + got), SEEK_SET) < 0 || read(fd, (char *)w + got, 64) != 64) break;
             }
         }
         {
@@ -140,7 +140,7 @@ int main(int argc, char **argv)
             if (w[i] < 0x10000) continue;
             p = place_of(w[i] & ~1u);
             /* (Code whose pages the app opened one by one is not said to be run by its mapping: a return into it has its lowest bit set.) */
-            if (!p || !((p->prot & 4) || ((w[i] & 1) && (strstr(p->path, "classes.") || strstr(p->path, ".odex") || strstr(p->path, ".oat") || strstr(p->path, ".so"))))) continue;
+            if (!p || !((p->prot & 4) || (argc > 6 && strstr(p->path, argv[6])) || ((w[i] & 1) && (strstr(p->path, "classes.") || strstr(p->path, ".odex") || strstr(p->path, ".oat") || strstr(p->path, ".so"))))) continue;
             snprintf(at, sizeof(at), "sp+%x", i * 4);
             say(at, w[i]);
         }

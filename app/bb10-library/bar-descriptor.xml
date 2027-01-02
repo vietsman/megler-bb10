@@ -14,6 +14,8 @@
   <asset path="megler-library" entry="true" type="Qnx/Elf">megler-library</asset>
   <asset path="megler-player" type="Qnx/Elf">megler-player</asset>
   <asset path="megler-phonewatch" type="Qnx/Elf">megler-phonewatch</asset>
+  <asset path="megler-push.bar">megler-push.bar</asset>
+  <asset path="megler-push.txt">megler-push.txt</asset>
   <asset path="megler-lib.sh">megler-lib.sh</asset>
   <asset path="assets">assets</asset>
   <asset path="android-root.tar">android-root.tar</asset>

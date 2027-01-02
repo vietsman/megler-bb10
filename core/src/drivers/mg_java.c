@@ -74,6 +74,12 @@
 /* Google Play services' splits an app that hosts them reads (mount_gms_splits): a bundle from Play Store has a few. */
 #define MAX_GMS_SPLITS 12
 
+/*
+ * Whether a frame of the app's has been drawn. A finger put on the screen before is none of the app's, with all it does until it goes: on Android the system's starting window is there then, or
+ * another app's, and takes it. Kept for the app it ended Kodi, whose own input asks its user interface what it can do with a touch before there is one, and it pressed whatever lay in that place
+ * where the start took long and the user was impatient.
+ */
+static volatile i32 g_frame_drawn;
 /* When the app's main thread began (main_thread): its first frame's time is said from there (mg_dvm_jit_cache_first_frame). */
 static u64 g_java_started_ns;
 
@@ -139,6 +145,7 @@ static struct {
      */
     char *text[MAX_TEXT];
     int ntext;
+    volatile i32 text_sent;            /* how many were queued since the start (mg_java_text.c) */
     /*
      * The phone's text messages and calls the app has not taken yet, oldest first (megler_sms_received, megler_call_logged):
      * "s<ms>\n<from>\n<text>" and "c<ms>\n<type>\n<seconds>\n<number>", as megler.Phone reads them. One EV_PHONE event each.
@@ -1441,6 +1448,11 @@ void mg_java_start_activity(const char *activity_class)
 {
     if (!activity_class || !activity_class[0]) return;
     mg_lock_acquire(&g_requested_lock);
+    /* (That there are messages for the app takes no other request's place: it would open its first page instead of the chat its user pressed, or of none at all. The shell says it again.) */
+    if (g_activity_requested && !strcmp(activity_class, MEGLER_PUSH_REQUEST)) {
+        mg_lock_release(&g_requested_lock);
+        return;
+    }
     mg_strlcpy(g_requested_activity, activity_class, sizeof(g_requested_activity));
     mg_lock_release(&g_requested_lock);
     mg_atomic_xchg(&g_activity_requested, 1);
@@ -5425,6 +5437,7 @@ N(Native_frameMark)
             mg_cpu_mark(MG_CPU_FIRST_FRAME);
             if (!told) mg_artvm_first_frame();
             told = true;
+            g_frame_drawn = 1;
         }
         w[0] = &M.window;
         w[1] = &M.run;
@@ -6025,6 +6038,7 @@ static void register_natives(void)
     mg_dvm_register(mg_java_location_natives());
     mg_dvm_register(mg_java_rs_natives());
     mg_dvm_register(mg_java_sensors_natives());
+    mg_dvm_register(mg_java_text_natives());
     mg_dvm_register(mg_java_bluetooth_natives());
     mg_dvm_register(mg_java_nfc_natives());
     mg_java_wifi_set_host(&J.config->wifi);
@@ -6361,6 +6375,7 @@ static bool java_start(const megler_run_config *config, const mg_apk_info *info)
     memset(&J, 0, sizeof(J));
     mg_lock_init(&J.lock);
     J.lock.name = "the main loop's lock (input, APKs)";
+    g_frame_drawn = 0;
     J.config = config;
     mg_process_exit_hook = process_exited;
     mg_process_loading_left_hook = process_loading_left;
@@ -6464,8 +6479,15 @@ static void trace_touch(int phase, int pointer_id, float x, float y)
 
 static void java_touch(int phase, int pointer_id, float x, float y)
 {
+    static volatile i32 early;               /* the fingers put down before the app's first frame, a bit each */
+    const i32 finger = (i32)(1u << (pointer_id & 31));
     if (phase < EV_DOWN || phase > EV_CANCEL) return;
     trace_touch(phase, pointer_id, x, y);
+    if (phase == EV_DOWN) early = g_frame_drawn ? early & ~finger : early | finger;
+    if (early & finger) {
+        if (phase == EV_DOWN) mg_note_once("java: a touch before the app's first frame is not given to it, as on Android");
+        return;
+    }
     /* A finger on the app: a Back after it is the app's again, whatever it said of going to the back before. */
     if (phase == EV_DOWN && B.ready == 2 && B.late_ns) {
         mg_lock_acquire(&B.lock);
@@ -6564,15 +6586,33 @@ static void push_text(const char *kind, const char *utf8)
     mg_lock_acquire(&J.lock);
     if (J.ntext < MAX_TEXT) {
         J.text[J.ntext++] = item;
+        J.text_sent++;
         queued = true;
     }
     mg_lock_release(&J.lock);
     /* (Said before the event is queued, so that it comes before what the framework says of it.) */
-    if (kind[0] != 'h' && mg_atomic_cas(&said, 0, 1) == 0)
-        mg_info("java: the first thing the keyboard sent (%s) reached the core %s", kind[0] == 't' ? "text" : kind[0] == 'd' ? "a Backspace" : "an Enter",
+    if (kind[0] != 'h' && kind[0] != '?' && mg_atomic_cas(&said, 0, 1) == 0)
+        mg_info("java: the first thing the keyboard sent (%s) reached the core %s", kind[0] == 't' ? "text" : kind[0] == 'd' ? "a Backspace" : kind[0] == 'E' ? "an input method's edit" : "an Enter",
                 queued ? "and waits for the app's main thread" : "and is dropped: the app has not taken what was sent before");
     if (queued) push_event(EV_TEXT, 0, 0, 0);
     else free(item);                   /* the app has not taken five hundred of them: it is not listening */
+}
+
+/* An input method's edit of the field `field` (megler_text_edit), for megler.InputMethods: "E<field> <what> <a> <b>\n<text>". */
+void mg_java_text_edit(int field, int what, const char *utf8, int a, int b)
+{
+    char *item = mg_sprintf("%d %d %d %d\n%s", field, what, a, b, utf8 ? utf8 : "");
+    push_text("E", item);
+    free(item);
+}
+
+/* How many things of the keyboard's were queued so far; and a question among them ("?"), answered by megler.TextState.told with at least the number given back. 0: no Java app. */
+u32 mg_java_text_sent(void) { return (u32)J.text_sent; }
+u32 mg_java_text_ask(void)
+{
+    if (!java_runs()) return 0;
+    push_text("?", NULL);
+    return (u32)J.text_sent;
 }
 
 void mg_java_text(const char *utf8)

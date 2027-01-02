@@ -176,6 +176,22 @@ Page {
                 }
             }
 
+            // Google's messages for it while it is closed (ClosedApps.cpp; megler-push reads it). Google Play's own wait unless it is said otherwise.
+            Header { title: megler.t("bb10.push.app") }
+            DropDown {
+                id: push
+                property string cur: page.pkg ? (megler.setting(page.key("push")) || (page.pkg == "com.android.vending" ? "off" : "on")) : "on"
+                title: megler.t("bb10.push.app")
+                options: [
+                    Option { text: megler.t("bb10.push.on"); description: megler.t("bb10.push.app.on.detail"); value: "on"; selected: push.cur != "off" },
+                    Option { text: megler.t("bb10.push.off"); description: megler.t("bb10.push.app.off.detail"); value: "off"; selected: push.cur == "off" }
+                ]
+                onSelectedValueChanged: if (page.ready && selectedValue && page.pkg && selectedValue != push.cur) {
+                    push.cur = selectedValue;
+                    megler.setSetting(page.key("push"), page.pkg == "com.android.vending" ? (push.cur == "on" ? "on" : "") : (push.cur == "off" ? "off" : ""));
+                }
+            }
+
             // What of the phone's an app whose manifest asks for it may have (app/bb10/phonewatch.c); not unless given here.
             Header { title: megler.t("bb10.phone"); visible: phone.visible }
             DropDown {

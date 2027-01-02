@@ -47,6 +47,11 @@ void player_log(const char *fmt, ...)
     strcat(g_log, "\n");
 }
 
+/* (The input method has a test of its own, tools/test-method.c: here there is none.) */
+static int g_method_fields, g_method_none;
+void player_method_field(int kind, int flags) { (void)kind; (void)flags; g_method_fields++; }
+void player_method_none(void) { g_method_none++; }
+bool player_method_key(screen_event_t sev) { (void)sev; return false; }
 void player_wake(void) { }
 static int g_capsule, g_redrawn;
 void player_capsule_state(int state) { g_redrawn += g_capsule != state; g_capsule = state; }

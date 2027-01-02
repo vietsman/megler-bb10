@@ -380,6 +380,20 @@ static void MEGLER_CB w_present_part(void *user, const void *pixels, int width, 
     if (pixels) post_pixels(pixels, width, height, stride, x, y, pw, ph);
 }
 
+/*
+ * The app's window posted once more as it is, from the player's own loop: the navigator wants a post within six seconds of an app that it brings back from its card, whatever the app has to draw.
+ * Without one it gives up ("failed to re-post. Restore cancelled") and starts nothing more, no app of anybody's, until another card is opened: Kodi did so, whose main thread hung.
+ */
+void player_window_again(void)
+{
+    const int part[4] = { 0, 0, 16, 16 };
+    screen_buffer_t buf = NULL;
+    if (!g_player.win) return;
+    pthread_mutex_lock(&g_post_lock);
+    if (screen_get_window_property_pv(g_player.win, SCREEN_PROPERTY_RENDER_BUFFERS, (void **)&buf) == 0 && buf) screen_post_window(g_player.win, buf, 1, part, 0);
+    pthread_mutex_unlock(&g_post_lock);
+}
+
 void player_window_host(megler_window_host *host)
 {
     memset(host, 0, sizeof(*host));
