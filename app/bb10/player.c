@@ -1282,11 +1282,7 @@ int main(int argc, char **argv)
     int density = 0, i, quit = 0;             /* (0: by the screen, density_of) */
     char *report, package[256], label[256], held[32];
     static char code[1100];
-<<<<<<< HEAD
-    bool java, compile = false, more = false, in_place = false, second = false, light = false, push_meta_done = false;
-=======
-    bool java, compile = false, more = false, in_place = false, second = false, light = false, pushed = false;
->>>>>>> main
+    bool java, compile = false, more = false, in_place = false, second = false, light = false, push_meta_done = false, pushed = false;
 
     if (argc > 1 && !strcmp(argv[1], "--tool")) return player_tool(argc - 1, argv + 1);
     mg_guest_tp_early();   /* the key at the first of the process: a library's patch record holds its slot */
