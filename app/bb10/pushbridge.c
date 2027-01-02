@@ -1,11 +1,17 @@
 /*
- * The Megler side of the mgcagent bridge, kept in the shared folder mgcagent reads as root:
+ * The Megler side of the mgcagent bridge, kept in account system data rather than user-visible shared storage:
  *
- *   push/state/<package>   the app's last state: start, foreground, background or exit, its pid and time
- *   push/apps/<package>.json  what mgcagent needs to notify or wake the app while it is closed: package, label,
- *                             icon path, invoke target (megler.<package>.open) and whether notifications are allowed
+ *   /accounts/1000/sysdata/pnsagent/bridge/state/<package>   the app's last state: start, foreground, background or exit,
+ *                                                        its pid and time
+ *   /accounts/1000/sysdata/pnsagent/bridge/apps/<package>.json  what mgcagent needs to notify or wake the app while it
+ *                                                           is closed: package, label, icon path, invoke target
+ *                                                           (megler.<package>.open) and whether notifications are allowed
  *
- * Files are written atomically (temporary and rename) so a reader never sees half a line.
+ * The bridge root lives in the stock pnsagent sysdata directory; the mgcagent addon creates and owns it
+ * (pnsagent:1000_shared, mode 2770) with a devuser ACL on the bridge and its subdirectories. /accounts/1000/sysdata and
+ * /accounts/1000/sysdata/pnsagent carry traverse ACLs for devuser so the player can reach it.
+ * Files are written atomically (temporary and rename), mode 0666: QNX checks write permission on the file itself when
+ * unlinking, so both users must be able to write files the other side creates. A reader never sees half a line.
  */
 #include "pushbridge.h"
 #include "player.h"
@@ -18,7 +24,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define PUSH_ROOT "/accounts/1000/shared/misc/megler/push"
+#define PUSH_ROOT "/accounts/1000/sysdata/pnsagent/bridge"
 
 static bool name_ok(const char *name)
 {
@@ -40,7 +46,9 @@ static void ensure_dirs(const char *path)
         if (buf[i] == '/' || buf[i] == 0) {
             char saved = buf[i];
             buf[i] = 0;
-            if (mkdir(buf, 0775) != 0 && errno != EEXIST) {
+            if (mkdir(buf, 0777) == 0) {
+                chmod(buf, 0777);
+            } else if (errno != EEXIST) {
                 /* (a parent that cannot be made: the write below fails and says so) */
             }
             buf[i] = saved;
@@ -64,7 +72,7 @@ static bool write_atomic(const char *path, const char *data, size_t len)
         unlink(tmp);
         return false;
     }
-    chmod(tmp, 0664);
+    chmod(tmp, 0666);
     if (rename(tmp, path) != 0) {
         unlink(tmp);
         return false;
