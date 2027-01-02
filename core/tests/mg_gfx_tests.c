@@ -475,6 +475,62 @@ static void image_of(const tbitmap *b, megler_gfx_image *out)
     out->version = 1;
 }
 
+/* The stand-in's own way for a bitmap turned by a quarter against its way for any matrix: every pixel, by each such turn, mirrored and not, scaled, clipped, faded, tinted, and over what is there. */
+static void test_quarter_turns(void)
+{
+    static const float turns[][6] = { { 0, -1, 90, 1, 0, 0 }, { 0, 1, 0, -1, 0, 70 }, { 0, 1, 0, 1, 0, 0 }, { 0, -1, 90, -1, 0, 70 }, { 0, -0.7f, 61.3f, 1.9f, 0, -7.2f }, { 0, 2.5f, -20, 0.4f, 0, 3.5f } };
+    tbitmap s, a, b;
+    megler_gfx_image image;
+    u32 seed = 99;
+    int i, k, way, wrong = 0;
+    say("  a bitmap turned by a quarter");
+    bitmap_make(&s, 70, 90);
+    bitmap_make(&a, 90, 70);
+    bitmap_make(&b, 90, 70);
+    image_of(&s, &image);
+    for (i = 0; i < 70 * 90; i++) {
+        u32 al;
+        seed = seed * 1103515245u + 12345u;
+        al = seed >> 28 < 12 ? 255 : seed >> 20 & 255;
+        s.px[i] = premultiplied(al << 24 | (seed >> 4 & 0xFFFFFF));
+    }
+    for (k = 0; k < (int)(sizeof(turns) / sizeof(turns[0])); k++)
+        for (way = 0; way < 4; way++) {
+            const float all[4] = { 0, 0, 70, 90 }, part[4] = { 3, 5, 51, 77 }, onto[4] = { 2, 4, 66, 81 };
+            megler_gfx_paint p = paint_of(way == 1 ? 0x90000000u : 0xFF000000u);
+            tbitmap *const to[2] = { &a, &b };
+            if (way == 2) p.filter_mode = MEGLER_GFX_BLEND_SRC_ATOP, p.filter_color = 0x80336699u;
+            if (way == 3) p.blend = MEGLER_GFX_BLEND_PLUS;
+            for (i = 0; i < 2; i++) {
+                mg_gfx_standin_no_quarters = i == 1;
+                H->draw_color(H->user, to[i]->cv, 0xFF204060u, MEGLER_GFX_BLEND_SRC);
+                H->save(H->user, to[i]->cv);
+                if (way == 1) H->clip_rect(H->user, to[i]->cv, 7, 9, 71, 60, MEGLER_GFX_CLIP_INTERSECT);
+                H->set_matrix(H->user, to[i]->cv, turns[k]);
+                H->draw_bitmap(H->user, to[i]->cv, &image, way & 1 ? part : all, way & 1 ? onto : all, &p);
+                H->restore(H->user, to[i]->cv);
+                H->set_matrix(H->user, to[i]->cv, k_identity);
+            }
+            mg_gfx_standin_no_quarters = false;
+            for (i = 0; i < 90 * 70; i++) wrong += a.px[i] != b.px[i];
+        }
+    CHECK_INT(wrong, 0);
+    /* (And one that stands a picture upright has its lower left corner at the upper left.) */
+    {
+        const float all[4] = { 0, 0, 70, 90 };
+        megler_gfx_paint p = paint_of(0xFF000000u);
+        H->draw_color(H->user, a.cv, 0, MEGLER_GFX_BLEND_CLEAR);
+        H->set_matrix(H->user, a.cv, turns[0]);
+        H->draw_bitmap(H->user, a.cv, &image, all, all, &p);
+        H->set_matrix(H->user, a.cv, k_identity);
+        CHECK_HEX(at(&a, 0, 0), s.px[89 * 70]);
+        CHECK_HEX(at(&a, 89, 69), s.px[69]);
+    }
+    bitmap_done(&s);
+    bitmap_done(&a);
+    bitmap_done(&b);
+}
+
 static void test_bitmaps(void)
 {
     tbitmap s, d;
@@ -1033,6 +1089,7 @@ int mg_gfx_tests_run(mg_test_sink sink, void *user, int *checks)
     test_matrix_and_clip();
     test_shapes();
     test_bitmaps();
+    test_quarter_turns();
     test_text();
     test_images();
     test_same_everywhere();

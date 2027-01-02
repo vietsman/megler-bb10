@@ -41,7 +41,7 @@ CXXF="-lang-c++ -O2 -g -Wall -Wno-unused-parameter -D_QNX_SOURCE -DQT_NO_DEBUG -
 
 "$MOC" -DQT_NO_DEBUG -I$SRC/src $SRC/src/Library.hpp -o $OBJ/moc_Library.cpp 2>>"$LOG" || { echo "moc failed"; tail "$LOG"; exit 1; }
 fails=0
-for s in $SRC/src/main.cpp $SRC/src/Library.cpp $SRC/src/LibraryMore.cpp $SRC/src/Defaults.cpp $SRC/src/FreeSpace.cpp $SRC/src/Compile.cpp $OBJ/moc_Library.cpp; do
+for s in $SRC/src/main.cpp $SRC/src/Library.cpp $SRC/src/LibraryMore.cpp $SRC/src/Defaults.cpp $SRC/src/FreeSpace.cpp $SRC/src/Compile.cpp $SRC/src/ClosedApps.cpp $OBJ/moc_Library.cpp; do
 	o=$OBJ/$(basename "${s%.cpp}").o
 	if ! $QCC $CXXF -c "$s" -o "$o" 2>>"$LOG"; then echo "FAIL $s"; fails=$((fails+1)); fi
 done
@@ -73,6 +73,10 @@ mkdir -p "$STAGE"
 "$QNX_HOST/usr/bin/ntoarm-strip.exe" -o "$STAGE/megler-library" "$OUT/megler-library"
 "$QNX_HOST/usr/bin/ntoarm-strip.exe" -o "$STAGE/megler-player" build/player-qnx/megler-player
 "$QNX_HOST/usr/bin/ntoarm-strip.exe" -o "$STAGE/megler-phonewatch" "$OUT/megler-phonewatch"
+# Megler Notifications (app/bb10-push), a package of its own that the library puts on the phone; which one it is, by what is in it.
+bash tools/build-push-qnx.sh "$VERSION.$BUILD" >>"$LOG" 2>&1 || { echo "FAIL megler-push"; tail -20 "$LOG"; exit 1; }
+cp build/push-qnx/megler-push.bar "$STAGE/megler-push.bar"
+cat app/bb10-push/*.c app/bb10/fetch.c app/bb10/root.c tools/make-push-bar.py | tr -d '\r' | sha256sum | cut -c1-16 > "$STAGE/megler-push.txt"
 cp $SRC/megler-lib.sh $SRC/icon.png "$STAGE/"
 sed -i 's/\r$//' "$STAGE/megler-lib.sh"
 cp -r $SRC/assets "$STAGE/assets"

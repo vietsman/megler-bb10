@@ -1503,6 +1503,65 @@ static MEGLER_CB void s_draw_color(void *user, void *canvas, uint32_t color, int
 }
 
 /*
+ * A bitmap turned by a quarter, mirrored or not, which is how an app stands a camera's photo upright (Bitmap.createBitmap with a matrix): the source's column is the pixel's row's alone and the
+ * source's row its column's, each worked out once, by the sums of the general way. The general way took some 900 ns a pixel on a BlackBerry Leap, five seconds of a photo of 3072x1728, in
+ * Messenger's editor. In squares of 32, for the source is gone through across its rows: a line of the cache is used eight times, not once. False: no memory for it.
+ */
+bool mg_gfx_standin_no_quarters;             /* the tests': the general way for these too, to compare */
+static bool draw_quarter(scanvas *v, const sstate *s, const megler_gfx_image *image, const float *src, const float *dst, const megler_gfx_paint *paint, const i32 *box, const i32 *within, double det)
+{
+    enum { SIDE = 32 };
+    const float *m = s->m;
+    const u32 alpha = paint->color >> 24;
+    const bool plain = alpha == 255 && !has_filter(paint) && s->alpha >= 255 && paint->blend == MEGLER_GFX_BLEND_SRC_OVER;
+    const i32 w = box[2] - box[0], h = box[3] - box[1];
+    i32 *cols = (i32 *)malloc(sizeof(i32) * ((size_t)w + (size_t)h)), *rows = cols ? cols + w : NULL;
+    i32 x, y, tx, ty;
+    if (!cols) return false;
+    for (x = 0; x < w; x++) {
+        const double dx = (double)(box[0] + x) + 0.5 - m[2], ly = (0.0 - m[3] * dx) / det;
+        i32 sy = -1;
+        if (ly >= dst[1] && ly < dst[3]) {
+            sy = pixel_at(floor(src[1] + (ly - dst[1]) * ((double)src[3] - src[1]) / ((double)dst[3] - dst[1])));
+            sy = sy < within[1] ? within[1] : sy > within[3] ? within[3] : sy;
+        }
+        cols[x] = sy;
+    }
+    for (y = 0; y < h; y++) {
+        const double dy = (double)(box[1] + y) + 0.5 - m[5], lx = (0.0 - m[1] * dy) / det;
+        i32 sx = -1;
+        if (lx >= dst[0] && lx < dst[2]) {
+            sx = pixel_at(floor(src[0] + (lx - dst[0]) * ((double)src[2] - src[0]) / ((double)dst[2] - dst[0])));
+            sx = sx < within[0] ? within[0] : sx > within[2] ? within[2] : sx;
+        }
+        rows[y] = sx;
+    }
+    for (ty = 0; ty < h; ty += SIDE)
+        for (tx = 0; tx < w; tx += SIDE) {
+            const i32 y1 = ty + SIDE < h ? ty + SIDE : h, x1 = tx + SIDE < w ? tx + SIDE : w;
+            for (y = ty; y < y1; y++) {
+                u8 *row = v->px + (size_t)(box[1] + y) * (size_t)v->stride + 4 * (size_t)box[0];
+                const u8 *from = (const u8 *)image->pixels + 4 * (size_t)(rows[y] < 0 ? 0 : rows[y]);
+                if (rows[y] < 0) continue;
+                for (x = tx; x < x1; x++) {
+                    u32 c;
+                    if (cols[x] < 0 || (s->cuts && cut_out(s, box[0] + x, box[1] + y))) continue;
+                    c = mg_rd32(from + (size_t)cols[x] * (size_t)image->stride);
+                    if (plain) {
+                        if ((c >> 24) == 255) mg_wr32(row + 4 * (size_t)x, c);
+                        else if (c) mg_wr32(row + 4 * (size_t)x, blended(MEGLER_GFX_BLEND_SRC_OVER, c, mg_rd32(row + 4 * (size_t)x)));
+                        continue;
+                    }
+                    c = faded(tinted(paint, faded(c, alpha)), s->alpha);
+                    mg_wr32(row + 4 * (size_t)x, blended(paint->blend, c, mg_rd32(row + 4 * (size_t)x)));
+                }
+            }
+        }
+    free(cols);
+    return true;
+}
+
+/*
  * Every pixel whose centre the matrix takes from inside `dst` gets the pixel
  * of the image that the same place in `src` falls in: the nearest one, never
  * one outside `src`.
@@ -1636,6 +1695,11 @@ static MEGLER_CB void s_draw_bitmap(void *user, void *canvas, const megler_gfx_i
         }
     }
     pend_out(v);
+    /* (The turn of a matrix put together of several leaves a hundred-millionth in the place of nothing: less than a thousandth of a pixel over all of the picture.) */
+    if (fabs((double)m[0]) * ((double)dst[2] - dst[0]) < 1e-3 && fabs((double)m[4]) * ((double)dst[3] - dst[1]) < 1e-3 && box[0] < box[2] && box[1] < box[3] && !mg_gfx_standin_no_quarters) {
+        const i32 within[4] = { sx0, sy0, sx1, sy1 };
+        if (draw_quarter(v, s, image, src, dst, paint, box, within, det)) return;
+    }
     for (y = box[1]; y < box[3]; y++) {
         u8 *row = v->px + (size_t)y * (size_t)v->stride;
         for (x = box[0]; x < box[2]; x++) {

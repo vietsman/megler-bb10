@@ -36,6 +36,8 @@ typedef struct mg_gfx_standin_shader {
  * memory), and not written at all where an opaque picture covers them: off unless a shell asks; one for all canvases.
  */
 void mg_gfx_standin_defer_fills(bool on);
+/* A bitmap turned by a quarter drawn by the way that is for any matrix, for a test to compare the two. */
+extern bool mg_gfx_standin_no_quarters;
 
 /*
  * For a shell that draws its canvases' shapes by code of its own, smooth at their edges, on the stand-in's canvases (the BB10 player: app/bb10/smooth.c). None of

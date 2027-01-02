@@ -1746,6 +1746,23 @@ typedef struct megler_gfx_image {
 
 typedef bool (MEGLER_CB *megler_gfx_write)(void *sink, const void *data, size_t size);
 
+/* A program for shader_program (megler_gfx_host): its text and its uniforms. A uniform: a vector of `rows` numbers, or a matrix of `columns` of them, `count` of these in an array (0: none). */
+typedef struct megler_gfx_uniform {
+    const char *name;
+    const float *values;
+    int rows, columns, count;
+    bool whole;                              /* an int's or a bool's */
+} megler_gfx_uniform;
+
+typedef struct megler_gfx_program {
+    const char *source;
+    const megler_gfx_uniform *uniforms;
+    int count;
+    void (*pixels)(void *data, uint32_t *out, int count, const float *m);
+    void (*done)(void *data);
+    void *data;
+} megler_gfx_program;
+
 typedef struct megler_gfx_host {
     void *user;
 
@@ -1885,6 +1902,39 @@ typedef struct megler_gfx_host {
     void *(MEGLER_CB *gl_window)(void *user, int layer, int width, int height, int red, int alpha);
     void (MEGLER_CB *gl_window_shown)(void *user, int layer, void *window);
     void (MEGLER_CB *gl_window_gone)(void *user, void *window);
+    /*
+     * Optional: a picture of the system's that OpenGL ES draws on (EGLNativePixmapType) and whose memory can be read, for a frame that the core wants in memory: one drawn for a TextureView or for an
+     * encoder, where EGL shares no surface's texture. Read back with glReadPixels, one of 720 x 720 took 152 ms on a BlackBerry Leap; out of such memory it is there 3 ms after it is drawn. `alpha` is the
+     * bits of the surface's configuration; 0: the fourth byte of a pixel says nothing. *pixels and *stride: its memory, rows from the top, B, G, R, A, valid for reading from glFinish on until something is
+     * drawn on it again. NULL: none, and the surface is a pbuffer. gl_memory_gone: its surface is gone, and it may go.
+     */
+    void *(MEGLER_CB *gl_memory)(void *user, int width, int height, int alpha, const void **pixels, int *stride);
+    void (MEGLER_CB *gl_memory_gone)(void *user, void *memory);
+
+    /*
+     * A shader that is a program of the app's own (Android's RuntimeShader, AGSL), for a shell that has the graphics processor run it; optional. The program's text and its uniforms are the shell's to
+     * copy; it is drawn with, given its matrix and let go of as the other shaders. NULL: not now, or not at all, and the core works its colours out itself and draws them as a bitmap -- a shell may
+     * say so until it has the program made, and is asked again at the next drawing. `pixels`: a row of its colours worked out by the core, premultiplied 0xAARRGGBB, the pixel i's place in the
+     * shader's coordinates (m0 (i + 0.5) + m2, m3 (i + 0.5) + m5), on any thread, for what the shell does not have the graphics processor draw; `done` with it as the shader goes. (With NULL
+     * returned neither is called again.)
+     */
+    void *(MEGLER_CB *shader_program)(void *user, const megler_gfx_program *program);
+
+    /*
+     * Optional, with gl_memory and draw_texture: a picture that an app's OpenGL ES drew on `memory` (gl_memory's) is the newest of the texture `texture_id` from now on, drawn by draw_texture straight
+     * from there, its rows from the top, premultiplied; nothing is copied. The drawing is finished. False: not here, and the core takes it out of the memory. gl_memory_free: whether that
+     * memory may be drawn on again, which the shell does not show any more; the core draws on another meanwhile. gl_memory_gone may come while it is the newest still: it stays until another is.
+     */
+    bool (MEGLER_CB *gl_memory_show)(void *user, void *memory, int texture_id);
+    bool (MEGLER_CB *gl_memory_free)(void *user, void *memory);
+    /*
+     * Optional: a picture of width x height in NV12 (BT.601, video range) in memory that the core writes and OpenGL ES samples as it lies: a camera's, for an app that draws it itself. `*pool` is
+     * the caller's, NULL at first: where its pictures come from, as many as it needs. *luma and *chroma: both with rows of *stride; *image: an EGLImage of it on the default display. NULL: none.
+     * camera_picture_done: nobody shows it any more, and it may be written again a little later. camera_pool_done: no more of them; those that are out still come back.
+     */
+    void *(MEGLER_CB *camera_picture)(void *user, void **pool, int width, int height, uint8_t **luma, uint8_t **chroma, int *stride, void **image);
+    void (MEGLER_CB *camera_picture_done)(void *user, void *picture);
+    void (MEGLER_CB *camera_pool_done)(void *user, void **pool);
 } megler_gfx_host;
 
 /*
@@ -1951,6 +2001,36 @@ enum {
 };
 enum { MEGLER_ENTER_DONE = 0, MEGLER_ENTER_NEWLINE, MEGLER_ENTER_GO, MEGLER_ENTER_SEARCH, MEGLER_ENTER_SEND, MEGLER_ENTER_NEXT, MEGLER_ENTER_PREVIOUS };
 enum { MEGLER_TEXT_BACKSPACE = 1, MEGLER_TEXT_ENTER, MEGLER_TEXT_DELETE, MEGLER_TEXT_LEFT, MEGLER_TEXT_RIGHT, MEGLER_TEXT_UP, MEGLER_TEXT_DOWN, MEGLER_TEXT_HOME, MEGLER_TEXT_END };
+
+/*
+ * A shell whose keyboard is an input method with a will of its own -- it composes, corrects, puts capitals and asks what stands before the
+ * cursor, as BlackBerry 10's does -- has what Android's InputConnection has, besides the four functions above and in one queue with them:
+ *
+ *   megler_text_watch       Says that it has one, before the app is run: what a field holds round its cursor is read as things change from then
+ *                         on. `moved` is called as the app or the user moved the cursor of the field, not for what the shell sent itself, on
+ *                         a thread of the app's: it must return at once.
+ *   megler_text_state_read  The field as it is once everything sent before has been dealt with, waiting for that `wait_ms` at the most. False: the
+ *                         app has not come round to it. Any thread but the app's.
+ *   megler_text_edit        An edit of the field numbered `field` (megler_text_state); of another by the time it arrives, it is dropped.
+ *
+ * Characters are whole ones (UTF-32), and places in the text are counted in them from `position`, where the selection starts.
+ */
+enum {
+    MEGLER_EDIT_COMMIT = 1,    /* `utf8` in place of what is composed, or of the selection; the cursor `a` characters from its end (1: right after it; 0 or less: from its start) */
+    MEGLER_EDIT_COMPOSE,       /* the same, and it is what is composed now */
+    MEGLER_EDIT_FINISH,        /* what is composed stays as it is and is composed no longer */
+    MEGLER_EDIT_REGION,        /* the text from `a` to `b` is what is composed now */
+    MEGLER_EDIT_SELECT,        /* the selection from `a` to `b` */
+    MEGLER_EDIT_DELETE         /* `a` characters before the cursor and `b` after it go; what is composed is finished first */
+};
+enum { MEGLER_TEXT_AROUND = 512 };
+typedef struct megler_text_state {
+    int field;                 /* another number for each `show` that begins afresh; 0: there is no field, or one that takes no text */
+    int position;              /* where the selection starts, the cursor where nothing is selected */
+    int caps;                  /* the capitals the field wants at the cursor: 0x1000 all, 0x2000 of a word, 0x4000 of a sentence */
+    int before_n, selected_n, after_n;
+    uint32_t before[MEGLER_TEXT_AROUND], selected[MEGLER_TEXT_AROUND], after[MEGLER_TEXT_AROUND];
+} megler_text_state;
 
 /* Called on the requesting thread, before read_clipboard returns. Zero length means
  * no text. On host failure omit the call so the core can use its local clip. */
@@ -3183,6 +3263,9 @@ MEGLER_API int megler_back_answered(unsigned quiet_ms, unsigned max_ms, unsigned
 /* The touch keyboard's half of text entry, for a Java app: see megler_keyboard_host. Any thread. */
 MEGLER_API void megler_text_commit(const char *utf8);
 MEGLER_API void megler_text_key(int key);
+MEGLER_API void megler_text_edit(int field, int what, const char *utf8, int a, int b);
+MEGLER_API void megler_text_watch(void (MEGLER_CB *moved)(void *user), void *user);
+MEGLER_API bool megler_text_state_read(megler_text_state *out, int wait_ms);
 MEGLER_API void megler_keyboard_closed(void);
 MEGLER_API void megler_keyboard_height(int pixels);
 /* How much of each edge of the surface the phone's bars cover, in pixels, for a Java app: see megler_system_bars_host. Any thread. */
@@ -3477,6 +3560,18 @@ typedef struct megler_network {
     bool roaming;
 } megler_network;
 MEGLER_API void megler_set_network(const megler_network *now);
+
+/*
+ * Google's messages for apps (Firebase Cloud Messaging), where the shell has a process of its own that holds this phone's one
+ * connection to mtalk.google.com for all of them. push_elsewhere: whether it does now; Google Play services in the app then
+ * make none, which would end that one. A message for this app is a file in <storage_dir>/services/data/push/<package>/ (one
+ * whose name has a dot is being written): "s<key>\t<value>\n" for each string of the message, "i" for an int, "l" for a long,
+ * "b" for bytes in hex, with \\, \n, \r, \t and \0 escaped. The app is told that it has some by megler_start_activity with
+ * MEGLER_PUSH_REQUEST (again some seconds later where the files are still there: another request that waits goes before it); one that does not run is started with MEGLER_BACKGROUND_PREFIX before it, gives them to its receivers,
+ * and ends when it is done (the framework's megler.Push).
+ */
+#define MEGLER_PUSH_REQUEST "megler.Push:"
+MEGLER_API void megler_set_push_elsewhere(bool on);
 
 /*
  * The phone's text messages and calls, for a Java app as Android has them (the framework's megler.Phone). Any thread.

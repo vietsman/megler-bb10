@@ -262,6 +262,8 @@ public final class Processes {
     }
     static String mainEndedBy() { return sMainEndedBy; }
     /* (On the main thread, from no code of the app's: the end is the app's own process's, Restarts.atExit.) */
+    /** The process has nothing left to do (megler.Push), and ends as an app's does whose main process was ended. */
+    static void finished() { leave(); }
     private static void leave() {
         Installs.settle();
         Native.killing();
@@ -1069,7 +1071,8 @@ public final class Processes {
             for (int k = 0; k < a.length; k++) {
                 Object n = adaptValue(a[k], l);
                 if (n != a[k]) {
-                    if (items == null) items = a.clone();
+                    // (Of Parcelable and not a clone, whose type is the sender's class: the receiver's objects cannot be stored in it.)
+                    if (items == null) items = java.util.Arrays.copyOf(a, a.length, android.os.Parcelable[].class);
                     items[k] = (android.os.Parcelable) n;
                 }
             }

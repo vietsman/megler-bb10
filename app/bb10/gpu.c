@@ -152,6 +152,488 @@ static EGLint (*p_eglClientWaitSyncKHR)(EGLDisplay, void *, EGLint, EGLTimeKHR);
 static EGLBoolean (*p_eglDestroySyncKHR)(EGLDisplay, void *);
 #define TILE_COLOR 0x00000001                 /* GL_COLOR_BUFFER_BIT0_QCOM */
 
+/* ---------------------------------------------------------------------------------- a frame's drawing, put in order */
+
+/*
+ * A layer (save_layer) in the middle of the window's picture ends the graphics processor's pass over that picture: a tiled one (the Adreno 225) puts all of the picture in memory, draws the
+ * layer, and takes the picture up again -- 13 to 15 ms for each layer on the Leap, 0.6 to 4 where the layers are made before the picture (probe/layercost.c), and Telegram's chats have eight
+ * in a frame. So what is drawn into the picture, and into each layer, is written down as it comes, in a list for each; a layer's is done as the layer ends, into a texture of its own size, and
+ * the picture's in one pass as it is shown. The calls of OpenGL that draw or set what a drawing goes by are written down where a framebuffer with a list is bound, and done at once where another
+ * is; those that make, fill or read a texture are done at once -- after all the lists, where one of them still draws from that texture (rec_run_all). A list can be done at any time: what comes
+ * after goes on from there. The flag gfx-gpu-inline: none of this, each call done as it comes.
+ */
+#define REC_CALLS(X)                                                                                                                                                                    \
+    X(glActiveTexture) X(glBindFramebuffer) X(glBindTexture) X(glBlendFunc) X(glClear) X(glClearColor) X(glDeleteTextures) X(glDisable) X(glDisableVertexAttribArray) X(glDrawArrays)     \
+    X(glEnable) X(glEnableVertexAttribArray) X(glFinish) X(glReadPixels) X(glScissor) X(glTexImage2D) X(glTexParameteri) X(glTexSubImage2D) X(glUniform1i) X(glUniform4fv)               \
+    X(glUseProgram) X(glVertexAttrib1f) X(glVertexAttrib4f) X(glVertexAttribPointer) X(glViewport) X(glStencilFunc) X(glStencilOp) X(glStencilOpSeparate) X(glStencilMask) X(glColorMask) \
+    X(glClearStencil) X(eglSwapBuffers)
+#define REC_DECLARE(name) static __typeof__(p_##name) r_##name;
+REC_CALLS(REC_DECLARE)
+#undef REC_DECLARE
+
+#define MAX_LAYERS 12
+#define REC_LISTS (1 + MAX_LAYERS)            /* the picture's, and that of each layer open within another */
+#define REC_USED 96
+#define REC_MOST (512u * 1024u)               /* a list of so many words is done before it grows on */
+enum { OP_ACTIVE = 1, OP_BIND, OP_BLEND, OP_CLEAR, OP_CLEAR_COLOR, OP_DISABLE, OP_ENABLE, OP_SCISSOR, OP_UNIFORM1I, OP_UNIFORM4FV, OP_PROGRAM, OP_ATTRIB1F, OP_ATTRIB4F, OP_VIEWPORT,
+       OP_UNIFORM, OP_STENCIL_FUNC, OP_STENCIL_OP, OP_STENCIL_SIDE, OP_STENCIL_MASK, OP_COLOR_MASK, OP_CLEAR_STENCIL, OP_DRAW };
+
+typedef struct reclist {
+    uint32_t *w;                             /* each: OP_*, how many words follow, and they */
+    size_t n, cap;
+    GLuint fbo;                              /* 0: none */
+    GLuint start;                            /* the texture unit 0 has as the list begins */
+    bool fresh;                              /* a new layer's: its texture is cleared first */
+    bool work;                               /* it draws or clears something: more than the state it begins with */
+    GLuint used[REC_USED];                   /* the textures it draws from */
+    int nused;
+} reclist;
+static reclist g_rec[REC_LISTS];
+static bool g_rec_on;
+static int g_rec_at = -1;                    /* the list what is drawn goes into; -1: done at once */
+static GLuint g_rec_fbo;                     /* the framebuffer bound where it is done at once */
+static GLuint g_rec_bound[3];                /* the texture each unit has, by the calls made */
+static int g_rec_unit;
+static unsigned g_rec_passes;
+static struct { const uint8_t *p; int size, stride; } g_rec_ptr[8];
+static unsigned g_rec_arrays, g_rec_real;    /* the vertices' arrays that are on: by the calls made; in OpenGL */
+static void st_forget(void);
+static void st_again(void);
+static void pool_done(int list);             /* what the list drew from may be drawn into again */
+
+/*
+ * A uniform of any kind (an app's own program's, agsl_draw), its numbers floats or, a whole number's, int32_t: a vector of `rows`, or a square matrix (`columns` as many), `n` of them. These calls are
+ * had by themselves: only such a program needs them, and there is none where one of them is missing.
+ */
+static void (*u_fv[5])(GLint, GLsizei, const GLfloat *), (*u_iv[5])(GLint, GLsizei, const GLint *), (*u_mat[5])(GLint, GLsizei, GLboolean, const GLfloat *);
+static bool uniform_calls(void)
+{
+    static const char *const names[] = { "glUniform1fv", "glUniform2fv", "glUniform3fv", "glUniform4fv", "glUniform1iv", "glUniform2iv", "glUniform3iv", "glUniform4iv", "glUniformMatrix2fv",
+                                         "glUniformMatrix3fv", "glUniformMatrix4fv" };
+    void *f[11];
+    int i;
+    for (i = 0; i < 11; i++) if (!(f[i] = (void *)player_egl_resolve(names[i]))) return false;
+    for (i = 0; i < 4; i++) {
+        u_fv[1 + i] = (void (*)(GLint, GLsizei, const GLfloat *))f[i];
+        u_iv[1 + i] = (void (*)(GLint, GLsizei, const GLint *))f[4 + i];
+        if (i < 3) u_mat[2 + i] = (void (*)(GLint, GLsizei, GLboolean, const GLfloat *))f[8 + i];
+    }
+    return true;
+}
+
+static void uniform_now(GLint at, int rows, int columns, bool whole, int n, const void *v)
+{
+    if (columns > 1) u_mat[rows](at, n, GL_FALSE, (const GLfloat *)v);
+    else if (whole) u_iv[rows](at, n, (const GLint *)v);
+    else u_fv[rows](at, n, (const GLfloat *)v);
+}
+
+static void rec_arrays(unsigned want)
+{
+    unsigned i;
+    for (i = 0; i < 8; i++) {
+        if (!((want ^ g_rec_real) >> i & 1)) continue;
+        if (want >> i & 1) r_glEnableVertexAttribArray(i);
+        else r_glDisableVertexAttribArray(i);
+    }
+    g_rec_real = want;
+}
+
+static void rec_draw(const uint32_t *a)
+{
+    unsigned want = 0, i;
+    const uint32_t *const data = a + 3 + 4 * a[2];
+    for (i = 0; i < a[2]; i++) {
+        const uint32_t *at = a + 3 + 4 * i;
+        want |= 1u << at[0];
+        r_glVertexAttribPointer(at[0], (GLint)at[1], GL_FLOAT, GL_FALSE, (GLsizei)at[2], (const uint8_t *)data + at[3]);
+    }
+    rec_arrays(want);
+    r_glDrawArrays(a[0], 0, (GLsizei)a[1]);
+}
+
+/*
+ * A framebuffer bound, and asked about: the driver cuts a scissor box to the size of the one drawn to before until it knows the
+ * new one's (probe/scissor.c; core/src/ndk/mg_egl.c does it for the apps' own OpenGL ES).
+ */
+static void fb_bind(GLenum target, GLuint fbo)
+{
+    r_glBindFramebuffer(target, fbo);
+    p_glCheckFramebufferStatus(target);
+}
+
+/* The list done: into its framebuffer, which stays bound. */
+static void rec_run(int k)
+{
+    reclist *b = &g_rec[k];
+    size_t i;
+    if (!b->fbo || (!b->work && !b->fresh)) return;
+    fb_bind(GL_FRAMEBUFFER, b->fbo);
+    if (b->fresh) {
+        r_glDisable(GL_SCISSOR_TEST);
+        r_glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        r_glClearColor(0, 0, 0, 0);
+        r_glClear(GL_COLOR_BUFFER_BIT);
+        b->fresh = false;
+    }
+    r_glActiveTexture(GL_TEXTURE0);
+    r_glBindTexture(GL_TEXTURE_2D, b->start);
+    for (i = 0; i < b->n; i += 1 + (b->w[i] >> 8)) {
+        const uint32_t *a = b->w + i + 1;
+        const float *f = (const float *)(const void *)a;
+        switch (b->w[i] & 255) {
+        case OP_ACTIVE: r_glActiveTexture(a[0]); break;
+        case OP_BIND: r_glBindTexture(a[0], a[1]); break;
+        case OP_BLEND: r_glBlendFunc(a[0], a[1]); break;
+        case OP_CLEAR: r_glClear(a[0]); break;
+        case OP_CLEAR_COLOR: r_glClearColor(f[0], f[1], f[2], f[3]); break;
+        case OP_DISABLE: r_glDisable(a[0]); break;
+        case OP_ENABLE: r_glEnable(a[0]); break;
+        case OP_SCISSOR: r_glScissor((GLint)a[0], (GLint)a[1], (GLsizei)a[2], (GLsizei)a[3]); break;
+        case OP_UNIFORM1I: r_glUniform1i((GLint)a[0], (GLint)a[1]); break;
+        case OP_UNIFORM4FV: r_glUniform4fv((GLint)a[0], (GLsizei)a[1], f + 2); break;
+        case OP_PROGRAM: r_glUseProgram(a[0]); break;
+        case OP_UNIFORM: uniform_now((GLint)a[0], (int)(a[1] & 255), (int)(a[1] >> 8 & 255), a[1] >> 16 != 0, (int)a[2], a + 3); break;
+        case OP_ATTRIB1F: r_glVertexAttrib1f(a[0], f[1]); break;
+        case OP_ATTRIB4F: r_glVertexAttrib4f(a[0], f[1], f[2], f[3], f[4]); break;
+        case OP_VIEWPORT: r_glViewport((GLint)a[0], (GLint)a[1], (GLsizei)a[2], (GLsizei)a[3]); break;
+        case OP_STENCIL_FUNC: r_glStencilFunc(a[0], (GLint)a[1], a[2]); break;
+        case OP_STENCIL_OP: r_glStencilOp(a[0], a[1], a[2]); break;
+        case OP_STENCIL_SIDE: r_glStencilOpSeparate(a[0], a[1], a[2], a[3]); break;
+        case OP_STENCIL_MASK: r_glStencilMask(a[0]); break;
+        case OP_COLOR_MASK: r_glColorMask((GLboolean)a[0], (GLboolean)a[1], (GLboolean)a[2], (GLboolean)a[3]); break;
+        case OP_CLEAR_STENCIL: r_glClearStencil((GLint)a[0]); break;
+        case OP_DRAW: rec_draw(a); break;
+        default: break;
+        }
+    }
+    b->n = 0;
+    b->nused = 0;
+    b->work = false;
+    b->start = g_rec_bound[0];
+    r_glActiveTexture(GL_TEXTURE0);
+    r_glBindTexture(GL_TEXTURE_2D, g_rec_bound[0]);
+    if (g_rec_unit) r_glActiveTexture(GL_TEXTURE0 + (GLenum)g_rec_unit);
+    pool_done(k);
+    g_rec_passes++;
+}
+
+/*
+ * All the lists done, the one that is being written last: what OpenGL's state is then is what that list left it at, as whoever writes it goes by (S). That is written down as its new beginning
+ * (st_again), for a layer's list may be done before the rest of it is, and leaves another. (The others have nothing written after their being done until their framebuffer is bound again, and
+ * that forgets the state: st_fbo.)
+ */
+static void rec_run_all(void)
+{
+    const unsigned before = g_rec_passes;
+    int k;
+    if (!g_rec_on) return;
+    for (k = 0; k < REC_LISTS; k++) if (k != g_rec_at) rec_run(k);
+    if (g_rec_at >= 0) {
+        const unsigned own = g_rec_passes;
+        rec_run(g_rec_at);
+        fb_bind(GL_FRAMEBUFFER, g_rec[g_rec_at].fbo);
+        if (g_rec_passes != own) st_again();
+    } else if (g_rec_passes != before) {
+        fb_bind(GL_FRAMEBUFFER, g_rec_fbo);
+        st_forget();
+    }
+}
+
+/* What is written down let go of, undone: its framebuffers are gone. */
+static void rec_drop(void)
+{
+    int k;
+    for (k = 0; k < REC_LISTS; k++) {
+        g_rec[k].n = 0;
+        g_rec[k].nused = 0;
+        g_rec[k].work = false;
+        g_rec[k].fbo = 0;
+        g_rec[k].fresh = false;
+        pool_done(k);
+    }
+    g_rec_at = -1;
+}
+
+/* Whether a list still draws from the texture. */
+static bool rec_uses(GLuint tex)
+{
+    int k, i;
+    if (!g_rec_on || !tex) return false;
+    for (k = 0; k < REC_LISTS; k++)
+        for (i = 0; i < g_rec[k].nused; i++) if (g_rec[k].used[i] == tex) return true;
+    return false;
+}
+
+static uint32_t *rec_put(int op, size_t words)
+{
+    static uint32_t nowhere[256];
+    reclist *b = &g_rec[g_rec_at];
+    if (b->n + words + 1 > b->cap) {
+        const size_t cap = (b->n + words + 1) * 2 + 4096;
+        uint32_t *w = (uint32_t *)realloc(b->w, cap * 4);
+        if (!w) {
+            /* (No memory for more: what is written is done, and there is room.) */
+            rec_run_all();
+            if (words + 1 > b->cap) return words <= 256 ? nowhere : NULL;
+        } else {
+            b->w = w;
+            b->cap = cap;
+        }
+    }
+    if (op == OP_DRAW || op == OP_CLEAR) b->work = true;
+    b->w[b->n] = (uint32_t)op | (uint32_t)words << 8;
+    b->n += words + 1;
+    return b->w + b->n - words;
+}
+
+static void rec_words(int op, uint32_t a, uint32_t b, uint32_t c, uint32_t d, size_t n)
+{
+    const uint32_t v[4] = { a, b, c, d };
+    memcpy(rec_put(op, n), v, n * 4);
+}
+
+static void rec_floats(int op, size_t lead, uint32_t a, const float *f, size_t n)
+{
+    uint32_t *w = rec_put(op, lead + n);
+    if (lead) w[0] = a;
+    memcpy(w + lead, f, n * 4);
+}
+
+static void rec_glActiveTexture(GLenum t)
+{
+    g_rec_unit = (int)(t - GL_TEXTURE0);
+    r_glActiveTexture(t);
+    if (g_rec_at >= 0) rec_words(OP_ACTIVE, t, 0, 0, 0, 1);
+}
+
+static void rec_glBindTexture(GLenum target, GLuint tex)
+{
+    if (g_rec_unit < 3) g_rec_bound[g_rec_unit] = tex;
+    r_glBindTexture(target, tex);
+    if (g_rec_at >= 0) rec_words(OP_BIND, target, tex, 0, 0, 2);
+}
+
+static void rec_glBindFramebuffer(GLenum target, GLuint fbo)
+{
+    int k;
+    for (k = 0; g_rec_on && fbo && k < REC_LISTS; k++) {
+        if (g_rec[k].fbo != fbo) continue;
+        if (g_rec_at != k && !g_rec[k].work) g_rec[k].n = 0, g_rec[k].start = g_rec_bound[0];
+        g_rec_at = k;
+        return;
+    }
+    g_rec_at = -1;
+    g_rec_fbo = fbo;
+    fb_bind(target, fbo);
+}
+
+#define REC_SAME(name, op, params, args, a, b, c, d, n)                                                                                                                                 \
+    static void rec_##name params                                                                                                                                                      \
+    {                                                                                                                                                                                  \
+        if (g_rec_at < 0) r_##name args;                                                                                                                                               \
+        else rec_words(op, (uint32_t)(a), (uint32_t)(b), (uint32_t)(c), (uint32_t)(d), n);                                                                                             \
+    }
+REC_SAME(glBlendFunc, OP_BLEND, (GLenum s, GLenum d), (s, d), s, d, 0, 0, 2)
+REC_SAME(glClear, OP_CLEAR, (GLbitfield m), (m), m, 0, 0, 0, 1)
+REC_SAME(glDisable, OP_DISABLE, (GLenum c), (c), c, 0, 0, 0, 1)
+REC_SAME(glEnable, OP_ENABLE, (GLenum c), (c), c, 0, 0, 0, 1)
+REC_SAME(glScissor, OP_SCISSOR, (GLint x, GLint y, GLsizei w, GLsizei h), (x, y, w, h), x, y, w, h, 4)
+REC_SAME(glUniform1i, OP_UNIFORM1I, (GLint at, GLint v), (at, v), at, v, 0, 0, 2)
+REC_SAME(glUseProgram, OP_PROGRAM, (GLuint p), (p), p, 0, 0, 0, 1)
+REC_SAME(glViewport, OP_VIEWPORT, (GLint x, GLint y, GLsizei w, GLsizei h), (x, y, w, h), x, y, w, h, 4)
+REC_SAME(glStencilFunc, OP_STENCIL_FUNC, (GLenum f, GLint r, GLuint m), (f, r, m), f, r, m, 0, 3)
+REC_SAME(glStencilOp, OP_STENCIL_OP, (GLenum a, GLenum b, GLenum c), (a, b, c), a, b, c, 0, 3)
+REC_SAME(glStencilOpSeparate, OP_STENCIL_SIDE, (GLenum s, GLenum a, GLenum b, GLenum c), (s, a, b, c), s, a, b, c, 4)
+REC_SAME(glStencilMask, OP_STENCIL_MASK, (GLuint m), (m), m, 0, 0, 0, 1)
+REC_SAME(glColorMask, OP_COLOR_MASK, (GLboolean r, GLboolean g, GLboolean b, GLboolean a), (r, g, b, a), r, g, b, a, 4)
+REC_SAME(glClearStencil, OP_CLEAR_STENCIL, (GLint s), (s), s, 0, 0, 0, 1)
+#undef REC_SAME
+
+static void rec_glClearColor(GLclampf r, GLclampf g, GLclampf b, GLclampf a)
+{
+    const float f[4] = { r, g, b, a };
+    if (g_rec_at < 0) r_glClearColor(r, g, b, a);
+    else rec_floats(OP_CLEAR_COLOR, 0, 0, f, 4);
+}
+
+static void rec_glUniform4fv(GLint at, GLsizei n, const GLfloat *f)
+{
+    uint32_t *w;
+    if (g_rec_at < 0) {
+        r_glUniform4fv(at, n, f);
+        return;
+    }
+    w = rec_put(OP_UNIFORM4FV, 2 + 4 * (size_t)n);
+    w[0] = (uint32_t)at;
+    w[1] = (uint32_t)n;
+    memcpy(w + 2, f, 16 * (size_t)n);
+}
+
+static void say_uniform(GLint at, int rows, int columns, bool whole, int n, const void *v)
+{
+    const size_t words = (size_t)rows * (size_t)columns * (size_t)n;
+    uint32_t *w;
+    if (at < 0) return;
+    if (g_rec_at < 0) {
+        uniform_now(at, rows, columns, whole, n, v);
+        return;
+    }
+    if (!(w = rec_put(OP_UNIFORM, 3 + words))) return;
+    w[0] = (uint32_t)at;
+    w[1] = (uint32_t)rows | (uint32_t)columns << 8 | (whole ? 1u << 16 : 0);
+    w[2] = (uint32_t)n;
+    memcpy(w + 3, v, words * 4);
+}
+
+static void rec_glVertexAttrib1f(GLuint i, GLfloat x)
+{
+    if (g_rec_at < 0) r_glVertexAttrib1f(i, x);
+    else rec_floats(OP_ATTRIB1F, 1, i, &x, 1);
+}
+
+static void rec_glVertexAttrib4f(GLuint i, GLfloat x, GLfloat y, GLfloat z, GLfloat w)
+{
+    const float f[4] = { x, y, z, w };
+    if (g_rec_at < 0) r_glVertexAttrib4f(i, x, y, z, w);
+    else rec_floats(OP_ATTRIB4F, 1, i, f, 4);
+}
+
+static void rec_glEnableVertexAttribArray(GLuint i) { g_rec_arrays |= 1u << i; }
+static void rec_glDisableVertexAttribArray(GLuint i) { g_rec_arrays &= ~(1u << i); }
+
+/* (Of floats all: the arrays are the caller's until the drawing, which takes them along.) */
+static void rec_glVertexAttribPointer(GLuint i, GLint size, GLenum type, GLboolean norm, GLsizei stride, const void *p)
+{
+    if (i < 8) g_rec_ptr[i].p = (const uint8_t *)p, g_rec_ptr[i].size = size, g_rec_ptr[i].stride = stride ? stride : size * 4;
+    if (g_rec_at < 0) r_glVertexAttribPointer(i, size, type, norm, stride, p);
+}
+
+static void rec_use(GLuint tex)
+{
+    reclist *b = &g_rec[g_rec_at];
+    int i;
+    for (i = b->nused - 1; tex && i >= 0; i--) if (b->used[i] == tex) return;
+    if (tex && b->nused < REC_USED) b->used[b->nused++] = tex;
+}
+
+static void rec_glDrawArrays(GLenum mode, GLint first, GLsizei n)
+{
+    const uint8_t *low = NULL;
+    size_t bytes = 0, at = 0;
+    uint32_t *w;
+    int i, k = 0;
+    bool one = true;
+    if (g_rec_at < 0) {
+        rec_arrays(g_rec_arrays);
+        r_glDrawArrays(mode, first, n);
+        return;
+    }
+    if (n <= 0) return;
+    for (i = 0; i < 8; i++) {
+        if (!(g_rec_arrays >> i & 1)) continue;
+        if (!low || g_rec_ptr[i].p < low) low = g_rec_ptr[i].p;
+        k++;
+    }
+    for (i = 0; i < 8; i++) {
+        /* One block of whole vertices, as the batches': or each array by itself. */
+        if (!(g_rec_arrays >> i & 1)) continue;
+        if (g_rec_ptr[i].p + g_rec_ptr[i].size * 4 > low + g_rec_ptr[i].stride) one = false;
+        if (at && at != (size_t)g_rec_ptr[i].stride) one = false;
+        at = (size_t)g_rec_ptr[i].stride;
+        bytes += (size_t)g_rec_ptr[i].size * 4 * (size_t)n;
+    }
+    if (one) bytes = at * (size_t)n;
+    if (!(w = rec_put(OP_DRAW, 3 + 4 * (size_t)k + bytes / 4))) return;
+    w[0] = mode;
+    w[1] = (uint32_t)n;
+    w[2] = (uint32_t)k;
+    if (one) memcpy(w + 3 + 4 * k, low + (size_t)first * at, bytes);
+    for (i = 0, k = 0, at = 0; i < 8; i++) {
+        uint32_t *a = w + 3 + 4 * k;
+        if (!(g_rec_arrays >> i & 1)) continue;
+        a[0] = (uint32_t)i;
+        a[1] = (uint32_t)g_rec_ptr[i].size;
+        if (one) {
+            a[2] = (uint32_t)g_rec_ptr[i].stride;
+            a[3] = (uint32_t)(g_rec_ptr[i].p - low);
+        } else {
+            const size_t each = (size_t)g_rec_ptr[i].size * 4;
+            uint8_t *to = (uint8_t *)(w + 3 + 4 * w[2]) + at;
+            int v;
+            a[2] = (uint32_t)each;
+            a[3] = (uint32_t)at;
+            for (v = 0; v < n; v++) memcpy(to + (size_t)v * each, g_rec_ptr[i].p + (size_t)(first + v) * (size_t)g_rec_ptr[i].stride, each);
+            at += each * (size_t)n;
+        }
+        k++;
+    }
+    rec_use(g_rec_bound[0]);
+    rec_use(g_rec_bound[2]);
+    if (g_rec[g_rec_at].n > REC_MOST || g_rec[g_rec_at].nused >= REC_USED - 2) rec_run_all();
+}
+
+/* The unit's texture is to be another than it is: after what is still to be drawn from it. (Unit 1's is the glyphs': added where none in use is, and begun again after rec_run_all.) */
+static void rec_changes(void)
+{
+    if (g_rec_unit != 1 && g_rec_unit < 3 && rec_uses(g_rec_bound[g_rec_unit])) rec_run_all();
+}
+
+static void rec_glTexImage2D(GLenum t, GLint level, GLint inside, GLsizei w, GLsizei h, GLint border, GLenum format, GLenum type, const void *p)
+{
+    rec_changes();
+    r_glTexImage2D(t, level, inside, w, h, border, format, type, p);
+}
+
+static void rec_glTexSubImage2D(GLenum t, GLint level, GLint x, GLint y, GLsizei w, GLsizei h, GLenum format, GLenum type, const void *p)
+{
+    rec_changes();
+    r_glTexSubImage2D(t, level, x, y, w, h, format, type, p);
+}
+
+static void rec_glTexParameteri(GLenum t, GLenum what, GLint v)
+{
+    rec_changes();
+    r_glTexParameteri(t, what, v);
+}
+
+static void rec_glDeleteTextures(GLsizei n, const GLuint *t)
+{
+    int i, k;
+    for (i = 0; i < n; i++) if (rec_uses(t[i])) rec_run_all();
+    r_glDeleteTextures(n, t);
+    for (i = 0; i < n; i++) {
+        for (k = 0; k < 3; k++) if (g_rec_bound[k] == t[i]) g_rec_bound[k] = 0;
+        for (k = 0; k < REC_LISTS; k++) if (g_rec[k].start == t[i]) g_rec[k].start = 0;
+    }
+}
+
+static void rec_glReadPixels(GLint x, GLint y, GLsizei w, GLsizei h, GLenum format, GLenum type, void *p)
+{
+    if (g_rec_at >= 0) rec_run_all();
+    r_glReadPixels(x, y, w, h, format, type, p);
+}
+
+static void rec_glFinish(void)
+{
+    rec_run_all();
+    r_glFinish();
+}
+
+static EGLBoolean rec_eglSwapBuffers(EGLDisplay d, EGLSurface s)
+{
+    rec_run_all();
+    return r_eglSwapBuffers(d, s);
+}
+
+/* (Before the first call of any of them: what the arrays are is followed from there.) */
+static void rec_load(void)
+{
+#define REC_TAKE(name) r_##name = p_##name; p_##name = rec_##name;
+    REC_CALLS(REC_TAKE)
+#undef REC_TAKE
+}
+
 static bool gl_load(void)
 {
     bool ok = true;
@@ -163,6 +645,7 @@ static bool gl_load(void)
     }
     GL_CALLS(GL_LOAD)
 #undef GL_LOAD
+    if (ok) rec_load();
     p_eglClientWaitSyncKHR = (EGLint(*)(EGLDisplay, void *, EGLint, EGLTimeKHR))player_egl_resolve("eglClientWaitSyncKHR");
     p_eglDestroySyncKHR = (EGLBoolean(*)(EGLDisplay, void *))player_egl_resolve("eglDestroySyncKHR");
     return ok;
@@ -229,6 +712,8 @@ typedef struct gfilter {
 
 typedef struct glayer {
     gtarget t;
+    int pool, ox, oy, tw, th;                /* which of the pool's that is, where in the canvas its first pixel lies, and how large it is */
+    int clips_made, clips_from;              /* what the stencil of what it is put on holds (g_clips_made): its own is another */
     int box[4];
     int alpha, blend;
     gfilter filter;                          /* what its pixels go through as it is put on (save_layer_paint) */
@@ -236,7 +721,6 @@ typedef struct glayer {
     bool clamp;                              /* ... and what lies outside its box is the box's edge, not nothing */
 } glayer;
 
-#define MAX_LAYERS 12
 #define MAX_DEPTH 256
 
 typedef struct gpu_canvas {
@@ -280,56 +764,16 @@ static size_t g_rows_cap;
 
 /* What the GPU did and what base did for it, said every 10 s. */
 static struct {
-    unsigned native, patched, kept, read_back, layers, bitmaps_made, bitmaps_gone, glyphs_made, masks_made, frames, draws;
-    double base_ms, show_ms, swap_ms, gpu_ms, blit_ms;
+    unsigned native, programs, patched, kept, read_back, layers, bitmaps_made, bitmaps_gone, glyphs_made, masks_made, frames, draws;
+    double base_ms, show_ms, swap_ms, gpu_ms, blit_ms, layer_pixels;
 } g_said;
 static size_t g_bitmap_bytes;                /* of the bitmaps made textures (bitmap_tex) */
-static bool g_frame_other;                   /* the views' frame going on drew something besides WebView holes */
-static unsigned g_skipped;                   /* frames of the views' not shown: only a WebView's hole, its own window already has the frame */
-/*
- * What the views' frame draws, call by call, to tell a frame that draws again what the last frame shown drew (its views
- * unchanged: a page animating in its own window among them, a browser's chrome around it) from one that changed them: the
- * views' window then keeps its buffer, as for a frame of nothing but a WebView's hole.
- */
-#define SIG_CAP 16384
-static unsigned char g_sig_now[SIG_CAP], g_sig_shown[SIG_CAP];
-static size_t g_sig_now_n, g_sig_shown_n;
-static bool g_sig_over, g_sig_shown_ok;
-enum { SIG_SAVE = 1, SIG_RESTORE, SIG_MATRIX, SIG_CLIP, SIG_CLIPPATH, SIG_LAYER, SIG_LAYER_PAINT, SIG_LAYER_BLUR,
-       SIG_COLOR, SIG_RECT, SIG_RRECT, SIG_OVAL, SIG_PATH, SIG_BITMAP, SIG_TEXT, SIG_TEXTURE, SIG_HOLE, SIG_CANVAS };
-static void sig_add(const void *p, size_t n)
-{
-    if (g_sig_over) return;
-    if (g_sig_now_n + n > SIG_CAP) { g_sig_over = true; return; }
-    memcpy(g_sig_now + g_sig_now_n, p, n);
-    g_sig_now_n += n;
-}
-static void sig_i(int v) { int32_t w = (int32_t)v; sig_add(&w, sizeof(w)); }
-static void sig_u(uint32_t v) { sig_add(&v, sizeof(v)); }
-static void sig_f(float v) { sig_add(&v, sizeof(v)); }
-static void sig_p(const void *p) { unsigned long v = (unsigned long)p; sig_add(&v, sizeof(v)); }
-static void sig_paint(const megler_gfx_paint *p)
-{
-    if (!p) { sig_i(0); return; }
-    sig_i(1);
-    sig_u(p->color); sig_i(p->style); sig_f(p->stroke_width); sig_i(p->flags); sig_i(p->cap); sig_i(p->join); sig_f(p->miter_limit);
-    sig_f(p->text_size); sig_i(p->text_align); sig_f(p->text_scale_x); sig_f(p->text_skew_x); sig_f(p->letter_spacing);
-    sig_i(p->blend); sig_i(p->filter_mode); sig_u(p->filter_color);
-    sig_f(p->shadow_radius); sig_f(p->shadow_dx); sig_f(p->shadow_dy); sig_u(p->shadow_color);
-    if (p->filter_matrix) { sig_i(1); sig_add(p->filter_matrix, 20 * sizeof(float)); } else sig_i(0);
-}
-static void sig_reset(void) { g_sig_now_n = 0; g_sig_over = false; }
-static void sig_shown_take(void)
-{
-    if (g_sig_over) { g_sig_shown_ok = false; return; }
-    memcpy(g_sig_shown, g_sig_now, g_sig_now_n);
-    g_sig_shown_n = g_sig_now_n;
-    g_sig_shown_ok = true;
-}
-static bool sig_same_shown(void)
-{
-    return g_sig_shown_ok && !g_sig_over && g_sig_now_n == g_sig_shown_n && memcmp(g_sig_now, g_sig_shown, g_sig_now_n) == 0;
-}
+static bool g_frame_other;                   /* the views' frame going on drew something since a page's place was let through in it, or no page's was (page_let_through) */
+static unsigned g_skipped, g_again;          /* frames of the views' not shown: the window had them already (page_alone; and of these, those that drew what was drawn before) */
+static bool g_window_new = true;             /* the views' window's buffers are new ones, or its picture is: nothing is known of what it shows */
+static int g_capsule_shown;                  /* what of Shift and Alt was in its corner when it was last shown (capsule_now) */
+/* What is to be in the corner: which sign, and whose picture of it, the phone's own or ours (capsule.c). */
+static int capsule_now(void) { return player_capsule_wanted() == PLAYER_CAPSULE_NONE ? 0 : player_capsule_wanted() + 16 * player_capsule_phone(); }
 static int g_timing = -1;                    /* the flag gfx-gpu-timing: the GPU's work waited for, and timed */
 
 /*
@@ -402,7 +846,31 @@ static struct {
     int blend;                               /* 0 none, 1 SRC_OVER, else 2 + a Porter-Duff mode */
     int stencil;                             /* 0 off, 1 the clip's test (the top bit) */
     bool scissor, valid;
+    int ox, oy;                              /* where in the canvas the framebuffer's first pixel is (a layer's own texture) */
+    int w, h;                                /* the canvas's size */
 } S;
+
+/*
+ * The layers' textures: each as large as a layer needs, given back as the layer has been put on -- as the list it is put on in has been done --, and let go of when none has asked for it for
+ * two seconds. Each with a stencil of its own once something in a layer asked for one.
+ */
+#define POOL 24
+#define POOL_KEEP 2000000
+typedef struct gpooled {
+    gtarget t;
+    GLuint stencil;
+    int w, h, ox, oy;
+    bool open, ready;                        /* a layer's now; its stencil is made ready for that one */
+    int reader;                              /* the list that has yet to draw it, -1 none */
+    long long used;
+} gpooled;
+static gpooled g_pool[POOL];
+
+static void pool_done(int list)
+{
+    int i;
+    for (i = 0; i < POOL; i++) if (g_pool[i].t.fbo && !g_pool[i].open && g_pool[i].reader == list) g_pool[i].reader = -1;
+}
 
 /* Each program as it is, and the same through a clip with round corners (g_round), with that clip as the program last had it. */
 typedef struct gprog {
@@ -448,9 +916,12 @@ static void st_forget(void)
 }
 
 static void tiling_begin(void);
+static void st_blend(int b);
+static void st_stencil(int mode);
 
 static void st_fbo(GLuint fbo, int w, int h)
 {
+    int i;
     if (!S.valid) st_forget();
     if (S.fbo == fbo) {
         if (fbo == g_tile_fbo && fbo) tiling_begin();
@@ -458,7 +929,13 @@ static void st_fbo(GLuint fbo, int w, int h)
     }
     tiling_end();
     p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
-    p_glViewport(0, 0, w, h);
+    /* (Another's list, or OpenGL itself: what this one's state is, nobody knows.) */
+    st_forget();
+    for (i = 0; i < g_nprogs; i++) memset(g_progs[i].rc, 0xFF, sizeof(g_progs[i].rc));
+    for (i = 0; i < POOL && fbo; i++) if (g_pool[i].open && g_pool[i].t.fbo == fbo) S.ox = g_pool[i].ox, S.oy = g_pool[i].oy;
+    p_glViewport(-S.ox, -S.oy, w, h);
+    S.w = w;
+    S.h = h;
     S.fbo = fbo;
     if (fbo == g_tile_fbo && fbo) tiling_begin();
 }
@@ -470,8 +947,17 @@ static void st_box(const int *box)
         S.scissor = true;
     }
     if (!memcmp(S.box, box, sizeof(S.box))) return;
-    p_glScissor(box[0], box[1], box[2] - box[0], box[3] - box[1]);
+    p_glScissor(box[0] - S.ox, box[1] - S.oy, box[2] - box[0], box[3] - box[1]);
     memcpy(S.box, box, sizeof(S.box));
+}
+
+/* The round clip told the program in use (by where a pixel is in the framebuffer). */
+static void round_say(gprog *g, const float *rc)
+{
+    const float at[4] = { rc[0] - (float)S.ox, rc[1] - (float)S.oy, rc[2], rc[3] };
+    p_glUniform4fv(g->u_c, 1, at);
+    p_glUniform4fv(g->u_r, 1, rc + 4);
+    memcpy(g->rc, rc, 8 * sizeof(float));
 }
 
 static void st_prog(GLuint p)
@@ -484,10 +970,39 @@ static void st_prog(GLuint p)
         S.prog = p;
     }
     if (g && memcmp(g->rc, g_round, sizeof(g_round))) {
-        p_glUniform4fv(g->u_c, 1, g_round);
-        p_glUniform4fv(g->u_r, 1, g_round + 4);
-        memcpy(g->rc, g_round, sizeof(g_round));
+        round_say(g, g_round);
     }
+}
+
+/* What the state is said once more, into a list that begins anew (rec_run_all). */
+static void st_again(void)
+{
+    const int blend = S.blend, stencil = S.stencil;
+    const GLuint prog = S.prog;
+    float rc[8];
+    int box[4], i;
+    bool cut = false;
+    if (!S.valid || S.fbo == ~0u) return;
+    p_glViewport(-S.ox, -S.oy, S.w, S.h);
+    if (S.scissor) {
+        memcpy(box, S.box, sizeof(box));
+        S.scissor = false;
+        S.box[0] = S.box[2] = -1;
+        st_box(box);
+    }
+    S.blend = S.stencil = -1;
+    if (blend >= 0) st_blend(blend);
+    if (stencil >= 0) st_stencil(stencil);
+    for (i = 0; i < g_nprogs; i++) {
+        if (g_progs[i].cut && g_progs[i].cut == prog) {
+            memcpy(rc, g_progs[i].rc, sizeof(rc));
+            cut = true;
+        }
+        memset(g_progs[i].rc, 0xFF, sizeof(g_progs[i].rc));
+    }
+    if (prog == ~0u) return;
+    p_glUseProgram(prog);
+    for (i = 0; cut && i < g_nprogs; i++) if (g_progs[i].cut == prog) round_say(&g_progs[i], rc);
 }
 
 /* Where a filter's numbers go in the program in use, which is `p` or the same through a round clip. */
@@ -829,6 +1344,9 @@ static void batch_flush(void)
 /* The kind of the vertices quad_vtx writes next (K_*). */
 static float g_kind;
 
+/* How the shapes drawn next are blended (st_blend): SRC_OVER but within soft_mix's. */
+static int g_mix = 1;
+
 /* One vertex's numbers. */
 static float *vtx(float *v, float x, float y, float u, float t, const float *col, const float *ex, float sc)
 {
@@ -909,6 +1427,7 @@ static bool window_fit(int w, int h)
         p_eglMakeCurrent(g_dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
         p_eglDestroySurface(g_dpy, g_surf);
         g_surf = EGL_NO_SURFACE;
+        g_window_new = true;
         screen_destroy_window_buffers(g_child);
         if (!player_window_shape(g_child, size) || screen_create_window_buffers(g_child, 2) != 0) {
             player_log("gpu: the child window's buffers of %dx%d refused (errno %d)", w, h, errno);
@@ -931,6 +1450,8 @@ static bool window_fit(int w, int h)
 /* The child window over the app's, with an EGL window surface: made once. */
 /* The windows of the app's group, from the bottom: a page's, a film's, an OpenGL view's; a media overlay's; the views'; an OpenGL view's over them. */
 enum { UNDER_Z = 1, OVERLAY_Z = 2, VIEWS_Z = 3, OVER_Z = 4 };
+
+static bool pages_on_gpu(void);
 
 static bool window_make(int w, int h)
 {
@@ -956,7 +1477,16 @@ static bool window_make(int w, int h)
          */
         void *share = mg_java_webview_context();
         bool shares = true;
-        g_ctx = p_eglCreateContext(g_dpy, g_config, share ? share : EGL_NO_CONTEXT, context_attribs);
+        if (!share && g_player.screen_w >= 1440 && g_player.screen_h >= 1440 && pages_on_gpu()) {
+            /*
+             * A Passport's EGL has OpenGL ES 3, and ANGLE, which Chromium brings with it, takes its display for one of 3 by that. The pages' context, made to share with a window's of 2, was of 2: ANGLE filled
+             * its table of functions by that and called glGenTransformFeedbacks, which is 3's, through a null pointer (Reddit, 0.1.0.94; vycandy1995-lgtm found it in ANGLE's source). So the window's is of 3 from the start.
+             */
+            static const EGLint three[] = { EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE };
+            g_ctx = p_eglCreateContext(g_dpy, g_config, EGL_NO_CONTEXT, three);
+            if (g_ctx != EGL_NO_CONTEXT) player_log("gpu: the window's context is of OpenGL ES 3, for the pages of a WebView on the graphics processor (the flag webview-gpu)");
+        }
+        if (g_ctx == EGL_NO_CONTEXT) g_ctx = p_eglCreateContext(g_dpy, g_config, share ? share : EGL_NO_CONTEXT, context_attribs);
         if (g_ctx == EGL_NO_CONTEXT && share) {
             /* (Made first, the render thread's may be of OpenGL ES 3, which a Passport's EGL lets share with its like alone: mg_java_webview.c, wv_egl. What is drawn here is OpenGL ES 2's in either.) */
             static const EGLint es3[] = { EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE };
@@ -1144,7 +1674,7 @@ static void target_gone(const gtarget *t)
 
 /* ------------------------------------------------------------------------------------------------------- targets */
 
-static bool target_make(gtarget *t, int w, int h)
+static bool picture_make(gtarget *t, int w, int h, bool stencil)
 {
     batch_flush();
     st_forget();
@@ -1158,15 +1688,19 @@ static bool target_make(gtarget *t, int w, int h)
     p_glGenFramebuffers(1, &t->fbo);
     p_glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
     p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t->tex, 0);
-    p_glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_RENDERBUFFER, g_stencil);
-    if (g_stencil_packed) p_glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, g_stencil);
+    if (stencil) p_glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_RENDERBUFFER, g_stencil);
+    if (stencil && g_stencil_packed) p_glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, g_stencil);
     if (p_glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
-        player_log("gpu: a framebuffer of %dx%d with a stencil%s is not complete", w, h, g_stencil_packed ? " (packed with depth)" : "");
+        player_log("gpu: a framebuffer of %dx%d%s is not complete", w, h, !stencil ? "" : g_stencil_packed ? " with a stencil (packed with depth)" : " with a stencil");
+        st_forget();
         return false;
     }
     st_forget();
     return true;
 }
+
+/* The canvas's own picture, with the stencil. */
+static bool target_make(gtarget *t, int w, int h) { return picture_make(t, w, h, true); }
 
 static void target_free(gtarget *t)
 {
@@ -1177,8 +1711,93 @@ static void target_free(gtarget *t)
     t->fbo = t->tex = 0;
 }
 
+static void pool_free(gpooled *p)
+{
+    target_free(&p->t);
+    if (p->stencil) p_glDeleteRenderbuffers(1, &p->stencil);
+    memset(p, 0, sizeof(*p));
+    p->reader = -1;
+}
+
+static size_t pool_bytes(void)
+{
+    size_t n = 0;
+    int i;
+    for (i = 0; i < POOL; i++) if (g_pool[i].t.fbo) n += (size_t)g_pool[i].w * (size_t)g_pool[i].h * 4;
+    return n;
+}
+
+/* Those nobody has asked for since `before` let go of; how many there were. */
+static int pool_trim(long long before)
+{
+    int i, n = 0;
+    for (i = 0; i < POOL; i++) {
+        if (!g_pool[i].t.fbo || g_pool[i].open || g_pool[i].reader >= 0 || g_pool[i].used >= before) continue;
+        pool_free(&g_pool[i]);
+        n++;
+    }
+    return n;
+}
+
+/* The canvas whose layers they were is gone: none is open. (`here`: OpenGL's context is this thread's, and they go too.) */
+static void pool_none(bool here)
+{
+    int i;
+    rec_drop();
+    for (i = 0; i < POOL; i++) {
+        g_pool[i].open = false;
+        g_pool[i].reader = -1;
+    }
+    if (here) pool_trim(now_us() + 1);
+    st_forget();
+}
+
+/* One of the pool's of w x h pixels or somewhat more, for a layer of the canvas's; -1: none to be had. */
+static int pool_take(const gcan *c, int w, int h)
+{
+    const size_t most = (size_t)c->w * (size_t)c->h * 4 * 6;
+    int i, best, turn;
+    w = (w + 63) & ~63;
+    h = (h + 63) & ~63;
+    if (w > c->w) w = c->w;
+    if (h > c->h) h = c->h;
+    for (turn = 0;; turn++) {
+        int room = -1;
+        for (i = 0, best = -1; i < POOL; i++) {
+            const gpooled *p = &g_pool[i];
+            if (!p->t.fbo) room = i;
+            else if (!p->open && p->reader < 0 && p->w >= w && p->h >= h && p->w * p->h <= 2 * w * h && (best < 0 || p->w * p->h < g_pool[best].w * g_pool[best].h)) best = i;
+        }
+        if (best >= 0) return best;
+        if (room >= 0 && (turn > 2 || pool_bytes() + (size_t)w * (size_t)h * 4 <= most)) {
+            gpooled *p = &g_pool[room];
+            batch_flush();
+            memset(p, 0, sizeof(*p));
+            p->reader = -1;
+            if (!picture_make(&p->t, w, h, false)) {
+                pool_free(p);
+                return -1;
+            }
+            p->w = w;
+            p->h = h;
+            return room;
+        }
+        /* (Full: those that are no layer's just now, and too small or too large for this one, go; then one that a list still draws from is taken as it is, once it has; made anew only where
+           none of those will do either. A frame of more layers of the whole screen than there is room for had every texture let go of and made again: 3 frames a second, for 15.) */
+        if (turn == 0 || turn == 2) {
+            pool_trim(now_us() + 1);
+        } else if (turn == 1) {
+            batch_flush();
+            rec_run_all();
+        } else {
+            return -1;
+        }
+    }
+}
+
 static gstate *top(gcan *c) { return &c->g->st[c->g->depth]; }
 
+static bool box_none(const int *b) { return b[2] <= b[0] || b[3] <= b[1]; }
 static gtarget *target_of(gcan *c) { return top(c)->target ? &c->g->layers[top(c)->target - 1].t : &c->g->pic; }
 
 /* Unbatched drawing into the canvas's current target, within `box` (the scissor), the stencil off. */
@@ -1239,7 +1858,7 @@ static void read_back(gcan *c, GLuint fbo, const int *box)
     st_fbo(fbo, c->w, c->h);
     tiling_end();
     step_begin();
-    p_glReadPixels(box[0], box[1], w, h, GL_RGBA, GL_UNSIGNED_BYTE, r);
+    p_glReadPixels(box[0] - S.ox, box[1] - S.oy, w, h, GL_RGBA, GL_UNSIGNED_BYTE, r);
     step_end(P_READ);
     for (y = 0; y < h; y++) memcpy(c->px + (size_t)(box[1] + y) * (size_t)c->stride + (size_t)box[0] * 4, r + (size_t)y * (size_t)w * 4, (size_t)w * 4);
     g_said.read_back++;
@@ -1608,6 +2227,37 @@ static void patch_end(gcan *c, const int *box, bool over, GLuint kept)
 }
 
 /* The blend a paint draws with lays over what is under it as SRC_OVER does (so: drawn onto transparent and laid over). */
+/*
+ * What a frame of the views draws, call by call, as one number: one that is that of the frame shown last, in the same part of the window, draws what the window has already, and is not shown
+ * (w_present). A browser's bars round a page that moves in a window of its own are drawn anew so with each of its frames. vietsman's (pull request 11), who kept the calls themselves. A bitmap is known by
+ * its number and version, a shader by one that no other has had; what a drawing takes from elsewhere as it is just then -- a video's newest picture as a texture -- makes the frame one that is shown.
+ */
+enum { SIG_SAVE = 1, SIG_RESTORE, SIG_MATRIX, SIG_CLIP, SIG_CLIP_PATH, SIG_LAYER, SIG_LAYER_PAINT, SIG_LAYER_BLUR, SIG_COLOR, SIG_RECT, SIG_ROUND, SIG_OVAL, SIG_PATH, SIG_BITMAP, SIG_TEXT, SIG_PAGE, SIG_TEXTURE, SIG_HOLE, SIG_CANVAS };
+static uint64_t g_sig, g_sig_shown;
+static bool g_sig_vague;
+static void sig_begin(void)
+{
+    g_sig = 0xCBF29CE484222325ull;
+    g_sig_vague = false;
+}
+static void sig_add(const gcan *c, int what, const void *data, size_t n)
+{
+    if (c != g_window) return;
+    g_sig = mix(g_sig, &what, sizeof(what));
+    if (data && n) g_sig = mix(g_sig, data, n);
+}
+static void sig_paint(const gcan *c, const megler_gfx_paint *p, void *shader)
+{
+    uint64_t number;
+    if (c != g_window) return;
+    if (p) g_sig = mix(g_sig, p, offsetof(megler_gfx_paint, filter_matrix));
+    if (p && p->filter_matrix) g_sig = mix(g_sig, p->filter_matrix, 20 * sizeof(float));
+    if (!shader) return;
+    number = player_shader_number(shader);
+    if (!number) g_sig_vague = true;
+    g_sig = mix(g_sig, &number, sizeof(number));
+}
+
 static bool over_safe(int blend) { return blend == MEGLER_GFX_BLEND_SRC_OVER; }
 
 /* ---------------------------------------------------------------------------------------- the canvas on the GPU */
@@ -1618,16 +2268,16 @@ static void said_maybe(void)
     if (!g_said_at) g_said_at = now;
     if (now - g_said_at < 10000000) return;
     player_log("gpu: 10 s: %u frames, %.1f ms showing each (%.1f of it the swap; waited for: the frame's drawing %.1f, the window's %.1f); "
-               "%u drawn on the GPU in %u draws, %u by base laid on "
-               "(%u of them read back first, %.1f ms of base's drawing), %u of base's as they were kept (%.1f MB); %u layers; %u bitmaps, %u glyphs and %u shapes made textures, %u bitmaps' let go "
+               "%u drawn on the GPU in %u draws (%u by programs of the app's own), %u by base laid on "
+               "(%u of them read back first, %.1f ms of base's drawing), %u of base's as they were kept (%.1f MB); %u layers (of %.0f thousand pixels each; %u passes in all); %u bitmaps, %u glyphs and %u shapes made textures, %u bitmaps' let go "
                "(%.0f MB of them now)",
                g_said.frames, g_said.frames ? g_said.show_ms / g_said.frames : 0, g_said.frames ? g_said.swap_ms / g_said.frames : 0,
                g_said.frames ? g_said.gpu_ms / g_said.frames : 0, g_said.frames ? g_said.blit_ms / g_said.frames : 0, g_said.native,
-               g_said.draws, g_said.patched, g_said.read_back, g_said.base_ms, g_said.kept, (double)g_kept_bytes / 1048576, g_said.layers, g_said.bitmaps_made, g_said.glyphs_made, g_said.masks_made,
+               g_said.draws, g_said.programs, g_said.patched, g_said.read_back, g_said.base_ms, g_said.kept, (double)g_kept_bytes / 1048576, g_said.layers, g_said.layers ? g_said.layer_pixels / g_said.layers / 1000 : 0, g_rec_passes, g_said.bitmaps_made, g_said.glyphs_made, g_said.masks_made,
                g_said.bitmaps_gone, (double)g_bitmap_bytes / 1048576);
     if (g_skipped) {
-        player_log("gpu: 10 s: %u frames of the views' not shown (only a WebView's hole, or what was shown last; its own window had the frame)", g_skipped);
-        g_skipped = 0;
+        player_log("gpu: 10 s: %u frames of the views' not shown, for the window had them: in %u a page's place alone was drawn, %u drew what the one before had", g_skipped, g_skipped - g_again, g_again);
+        g_skipped = g_again = 0;
     }
     {
         char line[900];
@@ -1648,6 +2298,7 @@ static void said_maybe(void)
         }
     }
     memset(&g_said, 0, sizeof(g_said));
+    g_rec_passes = 0;
     g_said_at = now;
 }
 
@@ -1681,6 +2332,12 @@ static bool to_gpu(gcan *c)
     /* (Base follows the canvas's clips by their boxes: their shapes are the stencil's, base's own parts among what it cuts.) */
     mg_gfx_standin_box_clips(c->soft);
     g_tile_fbo = g->pic.fbo;
+    {
+        struct stat st;
+        g_rec_on = !p_glStartTilingQCOM && stat("/accounts/1000/shared/misc/megler/flags/gfx-gpu-inline", &st) != 0;
+        g_rec[0].fbo = g->pic.fbo;
+        st_forget();
+    }
     g_frame_new = true;
     while (g_nclips > 0) free(g_clips[--g_nclips].tri);
     g_clips_made = -1;
@@ -1690,13 +2347,15 @@ static bool to_gpu(gcan *c)
 /* Back to base alone (a failure): the picture into the memory, the GPU's let go. */
 static void from_gpu(gcan *c)
 {
-    int all[4] = { 0, 0, c->w, c->h }, i;
+    int all[4] = { 0, 0, c->w, c->h };
     gpu_canvas *g = c->g;
     if (!g) return;
     if (current()) {
         read_back(c, g->pic.fbo, all);
-        for (i = 0; i < MAX_LAYERS; i++) target_free(&g->layers[i].t);
+        pool_none(true);
         target_free(&g->pic);
+    } else {
+        pool_none(false);
     }
     free(g);
     c->g = NULL;
@@ -1710,7 +2369,9 @@ static bool picture_again(gcan *c)
         surface_settle(g_cw, g_ch);
         st_forget();
     }
+    g_window_new = true;
     if (!target_make(&c->g->pic, c->w, c->h)) return false;
+    g_rec[0].fbo = c->g->pic.fbo;
     st_fbo(c->g->pic.fbo, c->w, c->h);
     p_glDisable(GL_SCISSOR_TEST);
     S.scissor = false;
@@ -1836,6 +2497,33 @@ static bool path_tris(gcan *c, const float *path, int count, tris *t)
     return true;
 }
 
+/* The stencil of what is drawn into there to be used: a layer's own is made as something in it first asks for one, and holds nothing yet of this layer's. */
+static void stencil_ready(gcan *c)
+{
+    gpooled *p;
+    if (!top(c)->target) return;
+    p = &g_pool[c->g->layers[top(c)->target - 1].pool];
+    if (p->ready) return;
+    batch_flush();
+    if (!p->stencil) {
+        p_glGenRenderbuffers(1, &p->stencil);
+        p_glBindRenderbuffer(GL_RENDERBUFFER, p->stencil);
+        p_glRenderbufferStorage(GL_RENDERBUFFER, g_stencil_packed ? 0x88F0 /* GL_DEPTH24_STENCIL8_OES */ : GL_STENCIL_INDEX8, p->w, p->h);
+        fb_bind(GL_FRAMEBUFFER, p->t.fbo);
+        p_glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_RENDERBUFFER, p->stencil);
+        if (g_stencil_packed) p_glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, p->stencil);
+        if (g_rec_at < 0) fb_bind(GL_FRAMEBUFFER, g_rec_fbo);
+        else fb_bind(GL_FRAMEBUFFER, g_rec[g_rec_at].fbo);
+    }
+    p->ready = true;
+    st_fbo(target_of(c)->fbo, c->w, c->h);
+    p_glDisable(GL_SCISSOR_TEST);
+    p_glStencilMask(0xFF);
+    p_glClearStencil(0x80);
+    p_glClear(GL_STENCIL_BUFFER_BIT);
+    st_forget();
+}
+
 /* The triangles' windings counted in the stencil's low seven bits (colour left alone), within the bound scissor. */
 static void stencil_count(const tris *t, int fill)
 {
@@ -1905,6 +2593,7 @@ static void clip_make(gcan *c)
     int i, from;
     if (g_clips_made == s->nclips && g_clips_from == s->from) return;
     batch_flush();
+    stencil_ready(c);
     if (g_clips_made < 0 || g_clips_made > s->nclips || g_clips_from != s->from) {
         /* From nothing: the top bit everywhere (everything let through), the windings none. */
         st_fbo(target_of(c)->fbo, c->w, c->h);
@@ -2086,6 +2775,7 @@ static bool path_native(gcan *c, const float *path, int count, int fill, const m
         return true;
     }
     if (s->complex) clip_make(c);
+    stencil_ready(c);
     bind(c, box);
     if (s->rounded) st_round(s->rc);
     st_blend(0);
@@ -2174,7 +2864,7 @@ static bool rect_cut(gcan *c, GLuint tex, float x0, float y0, float x1, float y1
     if (y1 > cy1) v1 -= (v1 - v0) * (y1 - cy1) / (y1 - y0), y1 = cy1;
     {
         GLuint prog = g_kind == K_BITMAP ? g_prog_tex : g_kind == K_BITMAP_BGRA ? g_prog_tex_bgra : g_kind == K_TINTED ? g_prog_tint : g_kind == K_GLYPH ? g_prog_mask : g_kind == K_ROUND ? g_prog_round : g_kind == K_RING ? g_prog_ring : g_kind == K_RADIAL ? g_prog_radial : g_kind == K_VIDEO ? g_prog_video : g_prog_color;
-        if (!(v = room_box(c, prog, tex, 1, 6, false))) return false;
+        if (!(v = room_box(c, prog, tex, g_mix, 6, false))) return false;
     }
     to_gl(c, x0, y0, pos);
     to_gl(c, x1, y0, pos + 2);
@@ -2197,6 +2887,8 @@ static bool plain_smooth(const megler_gfx_paint *p, void *shader)
     return !shader && (p->flags & MEGLER_GFX_ANTI_ALIAS) && p->blend == MEGLER_GFX_BLEND_SRC_OVER && p->filter_mode < 0 && !p->filter_matrix && p->shadow_radius <= 0;
 }
 static bool path_mask(gcan *c, const float *path, int count, int fill, const megler_gfx_paint *paint);
+static bool round_blended(gcan *c, float l, float t, float r, float b, float rx, float ry, const megler_gfx_paint *paint, void *shader);
+static bool path_blended(gcan *c, const float *path, int count, int fill, const megler_gfx_paint *paint, void *shader);
 static bool pattern_native(gcan *c, float l, float t, float r, float b, const float *rc, const megler_gfx_paint *p, void *shader);
 static bool round_shape(gcan *c, float l, float t, float r, float b, float rx, float ry, float *rc);
 
@@ -2255,6 +2947,35 @@ static void rect_native(gcan *c, float l, float t, float r, float b, const float
     quad_vtx(v, pos, uv, col, NULL, 1);
 }
 
+/*
+ * A shape with smooth edges in a colour by another blend mode than SRC_OVER, where OpenGL's blending of the colour made so much fainter at an edge is that mode laid on in part: what is under
+ * it stays as it is, or by so much less as the colour covers. A hole with round corners (CLEAR), what is outside a circle taken off a layer (DST_IN, DST_OUT): base drew them over the pixels
+ * read back. The blending (st_blend) and the paint to draw with; 0: not such a one.
+ */
+static int soft_mix(const megler_gfx_paint *p, void *shader, megler_gfx_paint *as)
+{
+    const uint32_t a = p->color >> 24;
+    int mode = p->blend;
+    if (shader || p->filter_mode >= 0 || p->filter_matrix || p->shadow_radius > 0) return 0;
+    *as = *p;
+    if (mode == MEGLER_GFX_BLEND_CLEAR || (mode == MEGLER_GFX_BLEND_SRC && a == 0)) mode = MEGLER_GFX_BLEND_DST_OUT, as->color = 0xFF000000u;
+    else if (mode == MEGLER_GFX_BLEND_DST_IN) mode = MEGLER_GFX_BLEND_DST_OUT, as->color = (255 - a) << 24;
+    else if (a == 255 && mode == MEGLER_GFX_BLEND_SRC) mode = MEGLER_GFX_BLEND_SRC_OVER;
+    else if (a == 255 && mode == MEGLER_GFX_BLEND_SRC_IN) mode = MEGLER_GFX_BLEND_SRC_ATOP;
+    else if (a == 255 && mode == MEGLER_GFX_BLEND_SRC_OUT) mode = MEGLER_GFX_BLEND_XOR;
+    else if (a == 255 && mode == MEGLER_GFX_BLEND_DST_ATOP) mode = MEGLER_GFX_BLEND_DST_OVER;
+    as->blend = MEGLER_GFX_BLEND_SRC_OVER;
+    switch (mode) {
+    case MEGLER_GFX_BLEND_SRC_OVER: return 1;
+    case MEGLER_GFX_BLEND_DST_OUT:
+    case MEGLER_GFX_BLEND_DST_OVER:
+    case MEGLER_GFX_BLEND_SRC_ATOP:
+    case MEGLER_GFX_BLEND_XOR:
+    case MEGLER_GFX_BLEND_SCREEN: return 2 + mode;
+    default: return 0;
+    }
+}
+
 /* A round rectangle (an oval: radii of half its size) filled with a colour, its edges smoothed. */
 static void round_native(gcan *c, float l, float t, float r, float b, float rx, float ry, const megler_gfx_paint *paint)
 {
@@ -2279,7 +3000,7 @@ static void round_native(gcan *c, float l, float t, float r, float b, float rx, 
                  scale > 0 ? scale : 1);
         return;
     }
-    if (!(v = room(c, g_prog_round, 0, 1, 6))) return;
+    if (!(v = room(c, g_prog_round, 0, g_mix, 6))) return;
     quad_vtx(v, pos, uv, col, ex, scale > 0 ? scale : 1);
 }
 
@@ -2323,7 +3044,7 @@ static bool ring_native(gcan *c, float l, float t, float r, float b, float rx, f
         if (m[1] == 0 && m[3] == 0) {
             rect_cut(c, 0, m[0] * x0 + m[2], m[4] * y0 + m[5], m[0] * x1 + m[2], m[4] * y1 + m[5], q[0], q[1], q[2], q[3], col, ex, scale);
         } else {
-            float pos[8], uv[8], *v = room(c, g_prog_ring, 0, 1, 6);
+            float pos[8], uv[8], *v = room(c, g_prog_ring, 0, g_mix, 6);
             if (!v) return true;
             quad_mapped(c, m, x0, y0, x1, y1, pos);
             for (k = 0; k < 4; k++) uv[2 * k] = q[k & 1 ? 2 : 0], uv[2 * k + 1] = q[k & 2 ? 3 : 1];
@@ -2535,6 +3256,158 @@ static bool rect_blended(gcan *c, float l, float t, float r, float b, const megl
     return true;
 }
 
+/* ------------------------------------------------------------------------------------------ programs of an app's own */
+
+/*
+ * An AGSL program (RuntimeShader's) is GLSL ES but for its types' names, its main and a color's layout: it is given those by the preprocessor, and made as every program here. The core asks for one on
+ * the thread that draws the app's views (w_shader_program), OpenGL's context is the render thread's: the first asking puts it down, that thread makes it after a frame (agsl_make), and it is there
+ * from then on; until then, and where the driver does not take it, the core works its colours out. The flag gfx-gpu-no-programs: none.
+ */
+#define AGSL 24
+#define AGSL_UNIFORMS 48
+typedef struct gagsl {
+    char *source;
+    int state;                               /* 0 asked for, 1 there, -1 not to be had */
+    GLuint prog;
+    int n;
+    struct { char name[48]; int rows, columns, count; bool whole; GLint at; } u[AGSL_UNIFORMS];
+} gagsl;
+static gagsl g_agsl[AGSL];
+static int g_nagsl;
+static volatile bool g_agsl_asked;
+static pthread_mutex_t g_agsl_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void *MEGLER_CB w_shader_program(void *user, const megler_gfx_program *p)
+{
+    int i, k, state = 0;
+    (void)user;
+    if (!g_window || !p->source || p->count > AGSL_UNIFORMS) return NULL;
+    pthread_mutex_lock(&g_agsl_lock);
+    for (i = 0; i < g_nagsl && strcmp(g_agsl[i].source, p->source); i++) { }
+    if (i < g_nagsl) {
+        state = g_agsl[i].state;
+    } else if (i < AGSL) {
+        gagsl *a = &g_agsl[i];
+        memset(a, 0, sizeof(*a));
+        a->n = p->count;
+        for (k = 0; k < p->count; k++) {
+            const megler_gfx_uniform *u = &p->uniforms[k];
+            snprintf(a->u[k].name, sizeof(a->u[k].name), "%s", u->name);
+            a->u[k].rows = u->rows;
+            a->u[k].columns = u->columns;
+            a->u[k].count = u->count;
+            a->u[k].whole = u->whole;
+            if (strlen(u->name) >= sizeof(a->u[k].name) || u->rows < 1 || u->rows > 4 || (u->columns > 1 && u->columns != u->rows)) a->state = -1;
+        }
+        if ((a->source = strdup(p->source))) g_nagsl++, g_agsl_asked = true;
+    }
+    pthread_mutex_unlock(&g_agsl_lock);
+    return state > 0 ? player_shader_program_new(p, i) : NULL;
+}
+
+/* Those asked for since made, on the thread that has the context, between two frames. */
+static void agsl_make(void)
+{
+    static const char *const head =
+        "precision highp float; precision highp int;\n"
+        "varying highp vec2 v_uv; varying mediump vec4 v_color;\n"
+        "#define half float\n#define half2 vec2\n#define half3 vec3\n#define half4 vec4\n#define float2 vec2\n#define float3 vec3\n#define float4 vec4\n"
+        "#define short int\n#define int2 ivec2\n#define int3 ivec3\n#define int4 ivec4\n#define short2 ivec2\n#define short3 ivec3\n#define short4 ivec4\n"
+        "#define bool2 bvec2\n#define bool3 bvec3\n#define bool4 bvec4\n#define half2x2 mat2\n#define half3x3 mat3\n#define half4x4 mat4\n#define float2x2 mat2\n#define float3x3 mat3\n"
+        "#define float4x4 mat4\n#define saturate(x) clamp(x, 0.0, 1.0)\n#define main agsl_main\n";
+    static const char *const tail =
+        "\n#undef main\nvoid main() { vec4 agsl_c = clamp(agsl_main(v_uv), 0.0, 1.0); gl_FragColor = vec4(min(agsl_c.bgr, vec3(agsl_c.a)), agsl_c.a) * v_color.a; }\n";
+    static int calls = -1;
+    int i, k;
+    if (!g_agsl_asked) return;
+    g_agsl_asked = false;
+    if (calls < 0) {
+        struct stat st;
+        calls = stat("/accounts/1000/shared/misc/megler/flags/gfx-gpu-no-programs", &st) != 0 && uniform_calls();
+    }
+    for (i = 0; i < AGSL; i++) {
+        gagsl *a = &g_agsl[i];
+        const long long t0 = now_us();
+        char *src, *at;
+        bool mine;
+        pthread_mutex_lock(&g_agsl_lock);
+        mine = i < g_nagsl && a->state == 0;
+        pthread_mutex_unlock(&g_agsl_lock);
+        if (!mine) continue;
+        src = calls ? (char *)malloc(strlen(head) + strlen(a->source) + strlen(tail) + 1) : NULL;
+        a->prog = 0;
+        if (src) {
+            strcpy(src, head);
+            strcat(src, a->source);
+            for (at = src + strlen(head); *at; at++) if ((unsigned char)*at > 126) *at = ' ';
+            for (at = src; (at = strstr(at, "layout(color)")) != NULL;) memset(at, ' ', 13);
+            strcat(src, tail);
+            a->prog = program_one(src);
+            free(src);
+            st_forget();
+            for (k = 0; a->prog && k < a->n; k++) a->u[k].at = p_glGetUniformLocation(a->prog, a->u[k].name);
+        }
+        player_log("gpu: a RuntimeShader's program of %d characters and %d uniforms %s (%d ms)", (int)strlen(a->source), a->n,
+                   a->prog ? "is run by the graphics processor" : "is not one for the graphics processor: the core runs it", (int)((now_us() - t0) / 1000));
+        pthread_mutex_lock(&g_agsl_lock);
+        a->state = a->prog ? 1 : -1;
+        pthread_mutex_unlock(&g_agsl_lock);
+    }
+}
+
+/* A rectangle filled by such a program, through the matrix and the clip; false: not one of those, or not drawn so. */
+static bool agsl_draw(gcan *c, float l, float t, float r, float b, const megler_gfx_paint *p, void *shader)
+{
+    gstate *s = top(c);
+    const float *m = s->m, *v;
+    const bool upright = m[1] == 0 && m[3] == 0;
+    float pos[8], uv[8], col[4] = { 1, 1, 1, 1 };
+    player_program pg;
+    const gagsl *a;
+    int box[4], i, k;
+    if (!shader || !player_shader_program(shader, &pg) || p->style != MEGLER_GFX_FILL || p->blend != MEGLER_GFX_BLEND_SRC_OVER || p->filter_mode >= 0 || p->filter_matrix || p->shadow_radius > 0)
+        return false;
+    a = &g_agsl[pg.number];
+    if (a->state <= 0 || !(fabs((double)m[0] * m[4] - (double)m[1] * m[3]) > 1e-30)) return false;
+    if (upright) box_exact(m, l, t, r, b, box), box_and(box, s->clip);
+    else memcpy(box, s->clip, sizeof(box));
+    if (box[2] <= box[0] || box[3] <= box[1]) return true;
+    if (!upright) quad_mapped(c, m, l, t, r, b, pos);
+    for (i = 0; i < 4; i++) {
+        const float X = (float)box[i & 1 ? 2 : 0], Y = (float)box[i & 2 ? 3 : 1];
+        const double x = upright ? (X - m[2]) / m[0] : i & 1 ? r : l, y = upright ? (Y - m[5]) / m[4] : i & 2 ? b : t;
+        if (upright) to_gl(c, X, Y, pos + 2 * i);
+        uv[2 * i] = (float)(pg.inv[0] * x + pg.inv[1] * y + pg.inv[2]);
+        uv[2 * i + 1] = (float)(pg.inv[3] * x + pg.inv[4] * y + pg.inv[5]);
+    }
+    col[3] = (float)((p->color >> 24) & 255) / 255.0f;
+    round_solid(c);
+    if (s->complex) clip_make(c);
+    bind(c, box);
+    if (s->complex) st_stencil(1);
+    st_blend(1);
+    st_prog(a->prog);
+    for (k = 0, v = pg.values; k < a->n; k++) {
+        const int n = a->u[k].count ? a->u[k].count : 1, words = a->u[k].rows * a->u[k].columns * n;
+        if (a->u[k].whole) {
+            int32_t whole[64];
+            for (i = 0; i < words && i < 64; i++) whole[i] = (int32_t)v[i];
+            if (words <= 64) say_uniform(a->u[k].at, a->u[k].rows, 1, true, n, whole);
+        } else {
+            say_uniform(a->u[k].at, a->u[k].rows, a->u[k].columns, false, n, v);
+        }
+        v += words;
+    }
+    direct_attribs(pos, uv, col, K_BITMAP);
+    step_begin();
+    p_glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    step_end(P_BATCH);
+    g_said.draws++;
+    g_said.native++;
+    g_said.programs++;
+    return true;
+}
+
 /* ------------------------------------------------------------------------------------------------- the host's calls */
 
 #define C ((gcan *)canvas)
@@ -2562,15 +3435,13 @@ static void MEGLER_CB w_canvas_free(void *user, void *canvas)
     pthread_mutex_lock(&g_lock);
     if (c->g) {
         const bool here = p_eglGetCurrentContext() == g_ctx;
-        int i;
         if (here) batch_flush();
-        for (i = 0; i < MAX_LAYERS; i++) here ? target_free(&c->g->layers[i].t) : target_gone(&c->g->layers[i].t);
+        if (g_window == c || !g_window) pool_none(here);
         here ? target_free(&c->g->pic) : target_gone(&c->g->pic);
         free(c->g);
         c->g = NULL;
         if (g_window == c) {
             g_window = NULL;
-            g_sig_shown_ok = false;
             window_hide();
         }
     }
@@ -2606,7 +3477,6 @@ static void MEGLER_CB w_flush(void *user, void *canvas)
         batch_flush();
         from_gpu(c);
         g_window = NULL;
-        g_sig_shown_ok = false;
         pthread_mutex_unlock(&g_lock);
         player_log("gpu: the window's memory is shown from now on (OpenGL frames composed with it): drawn by base again");
         if (B.flush) B.flush(user, c->soft);
@@ -2625,6 +3495,7 @@ static void MEGLER_CB w_touched(void *user, void *canvas)
 {
     gcan *c = C;
     if (of_another(c)) return;
+    if (c == g_window) g_frame_other = true;
     if (gpu_ready(c)) {
         int all[4] = { 0, 0, c->w, c->h };
         upload(c, c->g->pic.tex, all, 0, 0);
@@ -2636,6 +3507,8 @@ static void MEGLER_CB w_touched(void *user, void *canvas)
 static void MEGLER_CB w_save(void *user, void *canvas)
 {
     gcan *c = C;
+    if (c == g_window && c->g && !c->g->depth) sig_begin();
+    sig_add(c, SIG_SAVE, NULL, 0);
     B.save(user, c->soft);
     if (c->g) {
         gpu_canvas *g = c->g;
@@ -2643,12 +3516,6 @@ static void MEGLER_CB w_save(void *user, void *canvas)
             g->lost++;
             return;
         }
-        /* (A frame of the views' window begins: what the frame before drew in it, whether it was shown or not, is past.) */
-        if (c == g_window && g->depth == 0) {
-            g_frame_other = false;
-            sig_reset();
-        }
-        sig_i(SIG_SAVE);
         g->st[g->depth + 1] = g->st[g->depth];
         g->depth++;
         g->st[g->depth].layer = -1;
@@ -2668,13 +3535,15 @@ static void layer_open(void *user, gcan *c, const float *bounds, int alpha, int 
     bool fits;
     /* base's canvas: a save and a clip to the bounds, the layer itself the GPU's. (Without a layer, base draws at once what is drawn from here on: its clip stays what it is then.) */
     B.save(user, c->soft);
-    fits = !g->lost && g->depth + 1 < MAX_DEPTH && g->nlayers < MAX_LAYERS && gpu_ready(c) && (g->layers[g->nlayers].t.fbo || target_make(&g->layers[g->nlayers].t, c->w, c->h));
+    fits = !g->lost && g->depth + 1 < MAX_DEPTH && g->nlayers < MAX_LAYERS && gpu_ready(c);
     if (fits && reach > 0) mg_gfx_standin_widen(c->soft, reach);
     if (bounds) B.clip_rect(user, c->soft, bounds[0], bounds[1], bounds[2], bounds[3], MEGLER_GFX_CLIP_INTERSECT);
     if (!fits) {
         g->lost++;
         return;
     }
+    /* (What is drawn so far is put down with the stencil as it is.) */
+    batch_flush();
     g->st[g->depth + 1] = g->st[g->depth];
     g->depth++;
     s = &g->st[g->depth];
@@ -2695,6 +3564,32 @@ static void layer_open(void *user, gcan *c, const float *bounds, int alpha, int 
     if (s->clip[3] < s->clip[1]) s->clip[3] = s->clip[1];
     l = &g->layers[g->nlayers];
     memcpy(l->box, s->clip, sizeof(l->box));
+    if ((l->pool = pool_take(c, l->box[2] - l->box[0] > 0 ? l->box[2] - l->box[0] : 1, l->box[3] - l->box[1] > 0 ? l->box[3] - l->box[1] : 1)) < 0) {
+        /* (None to be had: what it holds is drawn by base, and lost, as where there are too many layers.) */
+        g->depth--;
+        g->lost++;
+        return;
+    }
+    {
+        gpooled *p = &g_pool[l->pool];
+        l->t = p->t;
+        l->tw = p->w;
+        l->th = p->h;
+        l->ox = p->ox = l->box[0];
+        l->oy = p->oy = l->box[1];
+        p->open = true;
+        p->ready = false;
+        p->reader = -1;
+        p->used = now_us();
+        g_rec[1 + g->nlayers].fbo = g_rec_on ? p->t.fbo : 0;
+        g_rec[1 + g->nlayers].fresh = g_rec_on;
+        g_rec[1 + g->nlayers].n = 0;
+        st_forget();
+    }
+    l->clips_made = g_clips_made;
+    l->clips_from = g_clips_from;
+    g_clips_made = -1;
+    g_said.layer_pixels += (double)(l->box[2] - l->box[0]) * (double)(l->box[3] - l->box[1]);
     l->alpha = alpha < 0 ? 0 : alpha > 255 ? 255 : alpha;
     l->blend = blend;
     l->filter.kind = FILTER_NONE;
@@ -2702,8 +3597,8 @@ static void layer_open(void *user, gcan *c, const float *bounds, int alpha, int 
     s->layer = g->nlayers;
     s->target = ++g->nlayers;
     s->rounded = false;                      /* (What is drawn into it is cut as it is put on, once.) */
-    /* Transparent to begin with, in its box. */
-    if (l->box[2] > l->box[0] && l->box[3] > l->box[1]) {
+    /* Transparent to begin with, in its box (rec_run does it where there is a list). */
+    if (!g_rec_on && l->box[2] > l->box[0] && l->box[3] > l->box[1]) {
         bind(c, l->box);
         p_glClearColor(0, 0, 0, 0);
         step_begin();
@@ -2716,9 +3611,9 @@ static void layer_open(void *user, gcan *c, const float *bounds, int alpha, int 
 static void MEGLER_CB w_save_layer(void *user, void *canvas, const float *bounds, int alpha, int blend)
 {
     gcan *c = C;
-    sig_i(SIG_LAYER);
-    if (bounds) sig_add(bounds, 4 * sizeof(float));
-    sig_i(alpha); sig_i(blend);
+    const int how[3] = { alpha, blend, bounds != NULL };
+    sig_add(c, SIG_LAYER, how, sizeof(how));
+    if (bounds) sig_add(c, SIG_LAYER, bounds, 4 * sizeof(float));
     if (!c->g) {
         B.save_layer(user, c->soft, bounds, alpha, blend);
         return;
@@ -2731,9 +3626,8 @@ static void MEGLER_CB w_save_layer_paint(void *user, void *canvas, const float *
 {
     gcan *c = C;
     int lost;
-    sig_i(SIG_LAYER_PAINT);
-    if (bounds) sig_add(bounds, 4 * sizeof(float));
-    sig_paint(paint);
+    sig_add(c, SIG_LAYER_PAINT, bounds, bounds ? 4 * sizeof(float) : 0);
+    sig_paint(c, paint, NULL);
     if (!c->g) {
         B.save_layer_paint(user, c->soft, bounds, paint);
         return;
@@ -2750,12 +3644,11 @@ static void MEGLER_CB w_save_layer_paint(void *user, void *canvas, const float *
 static void MEGLER_CB w_save_layer_blur(void *user, void *canvas, const float *bounds, int alpha, float rx, float ry, bool clamp)
 {
     gcan *c = C;
-    const float *m;
-    sig_i(SIG_LAYER_BLUR);
-    if (bounds) sig_add(bounds, 4 * sizeof(float));
-    sig_i(alpha); sig_f(rx); sig_f(ry); sig_i(clamp ? 1 : 0);
+    const float *m, how[4] = { (float)alpha, rx, ry, clamp };
     float scale, sx, sy;
     int lost;
+    sig_add(c, SIG_LAYER_BLUR, how, sizeof(how));
+    if (bounds) sig_add(c, SIG_LAYER_BLUR, bounds, 4 * sizeof(float));
     if (!c->g) {
         if (B.save_layer_blur) B.save_layer_blur(user, c->soft, bounds, alpha, rx, ry, clamp);
         else B.save_layer(user, c->soft, bounds, alpha, MEGLER_GFX_BLEND_SRC_OVER);
@@ -2793,10 +3686,12 @@ static const char *const k_fs_at =
     "}\n";
 static const char *const k_fs_small =
     "void main() { vec2 d = u_f[0].xy, e = vec2(d.x, -d.y); gl_FragColor = (at(v_uv + d) + at(v_uv - d) + at(v_uv + e) + at(v_uv - e)) * 0.25; }\n";
+/* (Each pair by its number: an Adreno 225 reads a uniform array wrong by a loop's counter, core/src/ndk/mg_egl.c, w_loops_source.) */
 static const char *const k_fs_blur =
+    "#define PAIR(k) { vec2 o = u_f[0].xy * u_f[k].x; c += (at(v_uv + o) + at(v_uv - o)) * u_f[k].y; }\n"
     "void main() {\n"
     "  vec4 c = at(v_uv) * u_f[0].z;\n"
-    "  for (int k = 3; k < 10; k++) { vec2 o = u_f[0].xy * u_f[k].x; c += (at(v_uv + o) + at(v_uv - o)) * u_f[k].y; }\n"
+    "  PAIR(3) PAIR(4) PAIR(5) PAIR(6) PAIR(7) PAIR(8) PAIR(9)\n"
     "  gl_FragColor = c;\n"
     "}\n";
 #define BLUR_PAIRS 7
@@ -2928,11 +3823,13 @@ static bool layer_blurred(gcan *c, glayer *l, gblurred *out, float *src)
     const float most = l->sx > l->sy ? l->sx : l->sy;
     float x0 = (float)l->box[0], y0 = (float)l->box[1], scale = 1, v[BLUR_FLOATS], own;
     int w = l->box[2] - l->box[0], h = l->box[3] - l->box[1], small = 1, left, n = 0, k;
-    gblurred at = { l->t.tex, c->w, c->h, { (float)l->box[0], (float)l->box[1], (float)l->box[2], (float)l->box[3] } };
+    gblurred at = { l->t.tex, l->tw, l->th, { (float)(l->box[0] - l->ox), (float)(l->box[1] - l->oy), (float)(l->box[2] - l->ox), (float)(l->box[3] - l->oy) } };
     bool ok = true;
     if (!blur_programs()) return false;
     while (small == 1 ? most > 2 : most > 3 * (float)small) small *= 2;
     batch_flush();
+    /* (Another's is still to be put on from there.) */
+    if (rec_uses(g_blur[0].t.tex) || rec_uses(g_blur[1].t.tex)) rec_run_all();
     st_tex(l->t.tex);
     p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
@@ -2940,7 +3837,8 @@ static bool layer_blurred(gcan *c, glayer *l, gblurred *out, float *src)
         /* (A texel more on each side: what the blur carries out of the box there is seen between it and the box's own. And the first begins at a multiple of all the pixels a texel
            is to stand for in the end, wherever the box does: a part of the layer drawn again has the very texels the whole had.) */
         const int step = left >= 4 ? 4 : 2;
-        const float fx = scale > 1 ? -(float)step : (float)(l->box[0] / small * small - step), fy = scale > 1 ? -(float)step : (float)(l->box[1] / small * small - step);
+        const float ox = scale > 1 ? 0 : (float)l->ox, oy = scale > 1 ? 0 : (float)l->oy;
+        const float fx = (scale > 1 ? -(float)step : (float)(l->box[0] / small * small - step)) - ox, fy = (scale > 1 ? -(float)step : (float)(l->box[1] / small * small - step)) - oy;
         w = (int)ceilf((at.in[2] - fx) / (float)step) + 1;
         h = (int)ceilf((at.in[3] - fy) / (float)step) + 1;
         if (!(ok = blur_target(&g_blur[n], w, h))) break;
@@ -2948,8 +3846,8 @@ static bool layer_blurred(gcan *c, glayer *l, gblurred *out, float *src)
         v[0] = (float)step / 4 / (float)at.w;
         v[1] = (float)step / 4 / (float)at.h;
         blur_pass(true, &at, &g_blur[n], w, h, fx + (float)step / 2, fy + (float)step / 2, (float)step, v, l->clamp);
-        x0 = scale > 1 ? x0 + fx * scale : fx;
-        y0 = scale > 1 ? y0 + fy * scale : fy;
+        x0 = scale > 1 ? x0 + fx * scale : fx + ox;
+        y0 = scale > 1 ? y0 + fy * scale : fy + oy;
         scale *= (float)step;
         left /= step;
         at.tex = g_blur[n].t.tex, at.w = g_blur[n].w, at.h = g_blur[n].h;
@@ -2983,7 +3881,7 @@ static bool layer_blurred(gcan *c, glayer *l, gblurred *out, float *src)
 static void MEGLER_CB w_restore(void *user, void *canvas)
 {
     gcan *c = C;
-    sig_i(SIG_RESTORE);
+    sig_add(c, SIG_RESTORE, NULL, 0);
     B.restore(user, c->soft);
     if (c->g) {
         gpu_canvas *g = c->g;
@@ -3001,16 +3899,35 @@ static void MEGLER_CB w_restore(void *user, void *canvas)
             GLenum bs, bd;
             int seen[4];
             static bool said;
+            const int list = 1 + s->layer;
+            bool nothing;
+            batch_flush();
+            /* (Nothing drawn into it, and laid over: there is nothing to put on.) */
+            nothing = g_rec_on && g_rec[list].fresh && !g_rec[list].work && l->blend == MEGLER_GFX_BLEND_SRC_OVER && l->filter.kind == FILTER_NONE;
             g->depth--;
+            g_clips_made = l->clips_made;
+            g_clips_from = l->clips_from;
             if (g_clips_made > g->st[g->depth].nclips) g_clips_made = -1;
             memcpy(seen, l->box, sizeof(seen));
             box_and(seen, g->st[g->depth].clip);
-            if (seen[2] > seen[0] && seen[3] > seen[1]) {
-                gblurred from = { l->t.tex, c->w, c->h, { 0, 0, 0, 0 } };
-                src[0] = (float)l->box[0];
-                src[1] = (float)l->box[1];
-                src[2] = (float)l->box[2];
-                src[3] = (float)l->box[3];
+            if (nothing || box_none(seen)) {
+                g_rec[list].n = 0;
+                g_rec[list].nused = 0;
+                g_rec[list].work = false;
+                g_rec[list].fresh = false;
+                pool_done(list);
+            } else if (g_rec_on) {
+                rec_run(list);
+            }
+            g_rec[list].fbo = 0;
+            if (g_rec_at == list) g_rec_at = -1, g_rec_fbo = l->t.fbo;
+            st_forget();
+            if (!nothing && !box_none(seen)) {
+                gblurred from = { l->t.tex, l->tw, l->th, { 0, 0, 0, 0 } };
+                src[0] = (float)(l->box[0] - l->ox);
+                src[1] = (float)(l->box[1] - l->oy);
+                src[2] = (float)(l->box[2] - l->ox);
+                src[3] = (float)(l->box[3] - l->oy);
                 if (l->sx > 0 || l->sy > 0) {
                     gblurred made;
                     float there[4];
@@ -3031,7 +3948,9 @@ static void MEGLER_CB w_restore(void *user, void *canvas)
                     st_blend(2 + l->blend);
                 }
                 draw_tex_box(c, from.tex, from.w, from.h, src, l->box, (float)l->alpha / 255.0f, &l->filter);
+                g_pool[l->pool].reader = g_rec_at;
             }
+            g_pool[l->pool].open = false;
             g->nlayers--;
             return;
         }
@@ -3046,8 +3965,7 @@ static void MEGLER_CB w_restore(void *user, void *canvas)
 static void MEGLER_CB w_set_matrix(void *user, void *canvas, const float *matrix)
 {
     gcan *c = C;
-    sig_i(SIG_MATRIX);
-    if (matrix) sig_add(matrix, 6 * sizeof(float));
+    sig_add(c, SIG_MATRIX, matrix, 6 * sizeof(float));
     B.set_matrix(user, c->soft, matrix);
     if (c->g && !c->g->lost) memcpy(top(c)->m, matrix, sizeof(float) * 6);
 }
@@ -3055,7 +3973,8 @@ static void MEGLER_CB w_set_matrix(void *user, void *canvas, const float *matrix
 static void MEGLER_CB w_clip_rect(void *user, void *canvas, float l, float t, float r, float b, int op)
 {
     gcan *c = C;
-    sig_i(SIG_CLIP); sig_f(l); sig_f(t); sig_f(r); sig_f(b); sig_i(op);
+    const float how[5] = { l, t, r, b, (float)op };
+    sig_add(c, SIG_CLIP, how, sizeof(how));
     B.clip_rect(user, c->soft, l, t, r, b, op);
     if (c->g && !c->g->lost) {
         gstate *s = top(c);
@@ -3099,8 +4018,9 @@ static void path_bounds(const float *path, int count, float *out)
 static void MEGLER_CB w_clip_path(void *user, void *canvas, const float *path, int count, int fill, int op)
 {
     gcan *c = C;
-    sig_i(SIG_CLIPPATH); sig_i(count); sig_i(fill); sig_i(op);
-    if (path && count > 0) sig_add(path, (size_t)count * sizeof(float));
+    const int how[3] = { count, fill, op };
+    sig_add(c, SIG_CLIP_PATH, how, sizeof(how));
+    sig_add(c, SIG_CLIP_PATH, path, (size_t)count * sizeof(float));
     B.clip_path(user, c->soft, path, count, fill, op);
     if (c->g && !c->g->lost) {
         gstate *s = top(c);
@@ -3126,11 +4046,41 @@ static bool native_ok(gcan *c)
     return s->clip[2] > s->clip[0] && s->clip[3] > s->clip[1];
 }
 
+/* A round rectangle, and a path, by one of soft_mix's blend modes. */
+static bool round_blended(gcan *c, float l, float t, float r, float b, float rx, float ry, const megler_gfx_paint *paint, void *shader)
+{
+    megler_gfx_paint as;
+    float path[PLAYER_ROUND_FLOATS];
+    bool ok = true;
+    if (paint->blend == MEGLER_GFX_BLEND_SRC_OVER || !(r > l) || !(b > t) || !(g_mix = soft_mix(paint, shader, &as))) {
+        g_mix = 1;
+        return false;
+    }
+    if (as.style == MEGLER_GFX_FILL) round_native(c, l, t, r, b, rx, ry, &as);
+    else ok = (as.flags & MEGLER_GFX_ANTI_ALIAS) && path_mask(c, path, player_smooth_round(path, l, t, r, b, rx, ry), MEGLER_GFX_WINDING, &as);
+    g_mix = 1;
+    return ok;
+}
+
+static bool path_blended(gcan *c, const float *path, int count, int fill, const megler_gfx_paint *paint, void *shader)
+{
+    megler_gfx_paint as;
+    bool ok;
+    if (paint->blend == MEGLER_GFX_BLEND_SRC_OVER || !(paint->flags & MEGLER_GFX_ANTI_ALIAS) || !(g_mix = soft_mix(paint, shader, &as))) {
+        g_mix = 1;
+        return false;
+    }
+    ok = path_mask(c, path, count, fill, &as);
+    g_mix = 1;
+    return ok;
+}
+
 static void MEGLER_CB w_draw_color(void *user, void *canvas, uint32_t color, int blend)
 {
-    if (blend != MEGLER_GFX_BLEND_CLEAR) g_frame_other = true;
-    sig_i(SIG_COLOR); sig_u(color); sig_i(blend);
     gcan *c = C;
+    const uint32_t how[2] = { color, (uint32_t)blend };
+    sig_add(c, SIG_COLOR, how, sizeof(how));
+    if (c == g_window && blend != MEGLER_GFX_BLEND_CLEAR) g_frame_other = true;
     if (c->g && !c->g->lost) {
         gstate *s;
         float col[4];
@@ -3173,9 +4123,11 @@ static void MEGLER_CB w_draw_color(void *user, void *canvas, uint32_t color, int
 
 static void MEGLER_CB w_draw_rect(void *user, void *canvas, float l, float t, float r, float b, const megler_gfx_paint *paint, void *shader)
 {
-    g_frame_other = true;
-    sig_i(SIG_RECT); sig_f(l); sig_f(t); sig_f(r); sig_f(b); sig_p(shader); sig_paint(paint);
     gcan *c = C;
+    const float how[4] = { l, t, r, b };
+    sig_add(c, SIG_RECT, how, sizeof(how));
+    sig_paint(c, paint, shader);
+    if (c == g_window) g_frame_other = true;
     if (c->g && !c->g->lost && gpu_ready(c)) {
         char rb[48];
         player_gradient pg;
@@ -3189,6 +4141,7 @@ static void MEGLER_CB w_draw_rect(void *user, void *canvas, float l, float t, fl
         if (native_ok(c) && grad_fill(paint, shader, &pg) && grad_native(c, l, t, r, b, paint, &pg)) return;
         if (native_ok(c) && rect_blended(c, l, t, r, b, paint, shader)) return;
         if (native_ok(c) && shader && pattern_native(c, l, t, r, b, NULL, paint, shader)) return;
+        if (native_ok(c) && agsl_draw(c, l, t, r, b, paint, shader)) return;
         key = kept_key(c, KEPT_RECT, paint, shader, NULL, (const float[]){ l, t, r, b }, 4, NULL, 0);
         if (kept_draw(c, key)) return;
         why(reason(c, paint, shader, "rect", rb, sizeof(rb)));
@@ -3201,9 +4154,11 @@ static void MEGLER_CB w_draw_rect(void *user, void *canvas, float l, float t, fl
 static void MEGLER_CB w_draw_round_rect(void *user, void *canvas, float l, float t, float r, float b, float rx, float ry, const megler_gfx_paint *paint,
                                         void *shader)
 {
-    g_frame_other = true;
-    sig_i(SIG_RRECT); sig_f(l); sig_f(t); sig_f(r); sig_f(b); sig_f(rx); sig_f(ry); sig_p(shader); sig_paint(paint);
     gcan *c = C;
+    const float how[6] = { l, t, r, b, rx, ry };
+    sig_add(c, SIG_ROUND, how, sizeof(how));
+    sig_paint(c, paint, shader);
+    if (c == g_window) g_frame_other = true;
     if (c->g && !c->g->lost && gpu_ready(c)) {
         char rb[48];
         float rc[8];
@@ -3218,6 +4173,7 @@ static void MEGLER_CB w_draw_round_rect(void *user, void *canvas, float l, float
             if (path_mask(c, path, player_smooth_round(path, l, t, r, b, rx, ry), MEGLER_GFX_WINDING, paint)) return;
         }
         if (native_ok(c) && shader && round_shape(c, l, t, r, b, rx, ry, rc) && pattern_native(c, l, t, r, b, rc, paint, shader)) return;
+        if (native_ok(c) && round_blended(c, l, t, r, b, rx, ry, paint, shader)) return;
         key = kept_key(c, KEPT_ROUND, paint, shader, NULL, (const float[]){ l, t, r, b, rx, ry }, 6, NULL, 0);
         if (kept_draw(c, key)) return;
         why(reason(c, paint, shader, "round", rb, sizeof(rb)));
@@ -3229,9 +4185,11 @@ static void MEGLER_CB w_draw_round_rect(void *user, void *canvas, float l, float
 
 static void MEGLER_CB w_draw_oval(void *user, void *canvas, float l, float t, float r, float b, const megler_gfx_paint *paint, void *shader)
 {
-    g_frame_other = true;
-    sig_i(SIG_OVAL); sig_f(l); sig_f(t); sig_f(r); sig_f(b); sig_p(shader); sig_paint(paint);
     gcan *c = C;
+    const float how[4] = { l, t, r, b };
+    sig_add(c, SIG_OVAL, how, sizeof(how));
+    sig_paint(c, paint, shader);
+    if (c == g_window) g_frame_other = true;
     if (c->g && !c->g->lost && gpu_ready(c)) {
         char rb[48];
         float rc[8];
@@ -3246,6 +4204,7 @@ static void MEGLER_CB w_draw_oval(void *user, void *canvas, float l, float t, fl
             if (path_mask(c, path, player_smooth_round(path, l, t, r, b, (r - l) / 2, (b - t) / 2), MEGLER_GFX_WINDING, paint)) return;
         }
         if (native_ok(c) && shader && round_shape(c, l, t, r, b, (r - l) / 2, (b - t) / 2, rc) && pattern_native(c, l, t, r, b, rc, paint, shader)) return;
+        if (native_ok(c) && round_blended(c, l, t, r, b, (r - l) / 2, (b - t) / 2, paint, shader)) return;
         key = kept_key(c, KEPT_OVAL, paint, shader, NULL, (const float[]){ l, t, r, b }, 4, NULL, 0);
         if (kept_draw(c, key)) return;
         why(reason(c, paint, shader, "oval", rb, sizeof(rb)));
@@ -3257,10 +4216,12 @@ static void MEGLER_CB w_draw_oval(void *user, void *canvas, float l, float t, fl
 
 static void MEGLER_CB w_draw_path(void *user, void *canvas, const float *path, int count, int fill, const megler_gfx_paint *paint, void *shader)
 {
-    g_frame_other = true;
-    sig_i(SIG_PATH); sig_i(count); sig_i(fill); sig_p(shader); sig_paint(paint);
-    if (path && count > 0) sig_add(path, (size_t)count * sizeof(float));
     gcan *c = C;
+    const int how[2] = { count, fill };
+    sig_add(c, SIG_PATH, how, sizeof(how));
+    sig_add(c, SIG_PATH, path, (size_t)count * sizeof(float));
+    sig_paint(c, paint, shader);
+    if (c == g_window) g_frame_other = true;
     if (c->g && !c->g->lost && gpu_ready(c)) {
         float pb[4], rc[8];
         char rb[48];
@@ -3268,6 +4229,7 @@ static void MEGLER_CB w_draw_path(void *user, void *canvas, const float *path, i
         if (native_ok(c) && plain_smooth(paint, shader) && path_mask(c, path, count, fill, paint)) return;
         if (native_ok(c) && plain_fill(paint, shader) && path_native(c, path, count, fill, paint)) return;
         if (native_ok(c) && shader && round_of(path, count, top(c)->m, rc) && pattern_native(c, 0, 0, 1, 1, rc, paint, shader)) return;
+        if (native_ok(c) && path_blended(c, path, count, fill, paint, shader)) return;
         key = kept_key(c, KEPT_PATH, paint, shader, NULL, (const float[]){ (float)fill }, 1, path, (size_t)count * sizeof(float));
         if (kept_draw(c, key)) return;
         path_bounds(path, count, pb);
@@ -3412,6 +4374,7 @@ static void trim(void)
         if (g_kept[i].key && g_kept[i].used < old) kept_drop(&g_kept[i]);
     for (i = 0; i < 2; i++)
         if (g_blur[i].t.fbo && g_blur[i].used < old) blur_forget(&g_blur[i]);
+    pool_trim(old);
     player_log("gpu: the phone is short of memory: %.1f MB of pictures given back, %.1f kept", (double)(before - g_bitmap_bytes - g_kept_bytes) / 1048576,
                (double)(g_bitmap_bytes + g_kept_bytes) / 1048576);
     st_forget();
@@ -3583,13 +4546,13 @@ static bool round_shape(gcan *c, float l, float t, float r, float b, float rx, f
 
 static void MEGLER_CB w_draw_bitmap(void *user, void *canvas, const megler_gfx_image *im, const float *src, const float *dst, const megler_gfx_paint *paint)
 {
-    g_frame_other = true;
-    sig_i(SIG_BITMAP);
-    if (im) { sig_i(1); sig_u(im->id); sig_u(im->version); sig_i(im->width); sig_i(im->height); sig_i(im->stride); } else sig_i(0);
-    if (src) sig_add(src, 4 * sizeof(float));
-    if (dst) sig_add(dst, 4 * sizeof(float));
-    sig_paint(paint);
     gcan *c = C;
+    const uint32_t how[4] = { im->id, im->version, (uint32_t)im->width, (uint32_t)im->height };
+    sig_add(c, SIG_BITMAP, how, sizeof(how));
+    if (src) sig_add(c, SIG_BITMAP, src, 4 * sizeof(float));
+    if (dst) sig_add(c, SIG_BITMAP, dst, 4 * sizeof(float));
+    sig_paint(c, paint, NULL);
+    if (c == g_window) g_frame_other = true;
     if (c->g && !c->g->lost && gpu_ready(c)) {
         bool tint = paint->filter_mode == MEGLER_GFX_BLEND_SRC_IN && !paint->filter_matrix;
         gfilter through = { FILTER_NONE, { 0 } };
@@ -3754,6 +4717,7 @@ static void MEGLER_CB hidden_give(void *user)
         return;
     }
     batch_flush();
+    rec_run_all();
     tiling_end();
     __sync_lock_test_and_set(&g_trim, 0);
     gone_settle();
@@ -3774,16 +4738,20 @@ static void MEGLER_CB hidden_give(void *user)
     }
     if (c && c->g && !c->g->depth && !c->g->lost && c->g->pic.fbo) {
         screen = (size_t)c->w * (size_t)c->h * 4;
-        for (i = 0; i < MAX_LAYERS; i++) {
-            if (!c->g->layers[i].t.fbo) continue;
-            target_free(&c->g->layers[i].t);
-            layers++;
-        }
+        own = pool_bytes();
+        layers = pool_trim(now_us() + 1);
+        own -= pool_bytes();
         target_free(&c->g->pic);
+        rec_drop();
+        for (i = 0; i < REC_LISTS; i++) {
+            free(g_rec[i].w);
+            g_rec[i].w = NULL;
+            g_rec[i].cap = 0;
+        }
         g_tile_fbo = 0;
         p_glDeleteRenderbuffers(1, &g_stencil);
         g_stencil = 0;
-        own = screen * (size_t)(layers + 1) + screen / (g_stencil_packed ? 1 : 4) + px_forget(c);
+        own += screen + screen / (g_stencil_packed ? 1 : 4) + px_forget(c);
     }
     free(g_rows);
     g_rows = NULL;
@@ -3850,6 +4818,7 @@ static bool path_mask(gcan *c, const float *path, int count, int fill, const meg
         if (g_mask_y + h + 1 > ATLAS_ROWS || g_nmasks > MASKS * 3 / 4) {
             /* (Full: begun again, what is drawn from it drawn first.) */
             batch_flush();
+            rec_run_all();
             masks_empty();
             g = mask_find(key);
         }
@@ -3916,12 +4885,14 @@ static void glyph_put(void *user, const void *key, unsigned gen, const uint8_t *
     }
     if (gen != g_atlas_gen) {
         batch_flush();
+        rec_run_all();
         atlas_empty();
         g_atlas_gen = gen;
     }
     g = glyph_find(key);
     if (!g || g_nglyphs > GLYPHS * 3 / 4) {
         batch_flush();
+        rec_run_all();
         atlas_empty();
         t->failed = t->n > 0;            /* (the run's glyphs before this one are gone from the atlas: base draws it) */
         if (t->failed) return;
@@ -3936,6 +4907,7 @@ static void glyph_put(void *user, const void *key, unsigned gen, const uint8_t *
         if (g_shelf_y + h + 1 > ATLAS) {
             /* (Full: begun again, and this run drawn by base: its glyphs before this one are gone from it.) */
             batch_flush();
+            rec_run_all();
             atlas_empty();
             t->failed = true;
             return;
@@ -4015,10 +4987,13 @@ static bool text_native(gcan *c, const uint16_t *text, int count, float x, float
 static void MEGLER_CB w_draw_text(void *user, void *canvas, const uint16_t *text, int count, float x, float y, const megler_gfx_paint *paint, void *tf,
                                   void *shader)
 {
-    g_frame_other = true;
-    sig_i(SIG_TEXT); sig_i(count); sig_f(x); sig_f(y); sig_p(tf); sig_p(shader); sig_paint(paint);
-    if (text && count > 0) sig_add(text, (size_t)count * sizeof(*text));
     gcan *c = C;
+    const float how[3] = { (float)count, x, y };
+    sig_add(c, SIG_TEXT, how, sizeof(how));
+    sig_add(c, SIG_TEXT, &tf, sizeof(tf));
+    sig_add(c, SIG_TEXT, text, (size_t)count * sizeof(*text));
+    sig_paint(c, paint, shader);
+    if (c == g_window) g_frame_other = true;
     if (c->g && !c->g->lost && gpu_ready(c)) {
         float w, size = paint->text_size, l, r, pad;
         char rb[48];
@@ -4081,6 +5056,7 @@ static gvideo *video_of(int id)
 
 static bool box_empty(const int *b) { return b[2] <= b[0] || b[3] <= b[1]; }
 static bool boxes_meet(const int *a, const int *b) { return a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]; }
+static bool box_within(const int *in, const int *out) { return box_empty(in) || (in[0] >= out[0] && in[1] >= out[1] && in[2] <= out[2] && in[3] <= out[3]); }
 
 static void box_or(int *box, const int *with)
 {
@@ -4166,10 +5142,8 @@ typedef struct gpage {
     bool under, placed;                      /* it is seen under the views; it is where it is to be */
     int place[4], hole[4];                   /* ... where it lies, and what the views leave open of it */
     int at[4];                               /* ... in the pixels of the app's window */
-    bool own;                                /* a frame of its own: its buffer swapped since the views' window was last shown */
-    bool moved;                              /* its place or size in the views' frame changed from the one shown last */
-    bool opaque;                             /* the hole was drawn whole (alpha 255) */
-    bool holed_now;                          /* drawn as a hole in the frame being shown */
+    bool whole;                              /* in the drawing going on nothing of the views is left where they let it through: not faded, not cut round */
+    int clear[4];                            /* where the views' window, as it was last shown, has nothing but this page to be seen */
 } gpage;
 static gpage g_pages[PAGES];
 
@@ -4264,10 +5238,7 @@ static void MEGLER_CB w_webview_window_shown(void *user, int id)
     gwebview *v;
     (void)user;
     pthread_mutex_lock(&g_wv_lock);
-    if ((p = page_of(id, false)) != NULL) {
-        p->shown = true;
-        p->own = true;
-    }
+    if ((p = page_of(id, false)) != NULL) p->shown = true;
     if ((v = webview_of(id, false)) != NULL) memset(v, 0, sizeof(*v));      /* (the texture has an older one) */
     pthread_mutex_unlock(&g_wv_lock);
 }
@@ -4308,7 +5279,6 @@ static int pages_before(gcan *c, const int *part)
                 box_or(p->hole, p->open);
             }
             p->under = true;
-            p->holed_now = true;
         } else if (p->under && !box_empty(left)) {
             /* (Its place was drawn again without it. Where only something else was, it stays as it is.) */
             p->under = false;
@@ -4331,6 +5301,21 @@ static int pages_before(gcan *c, const int *part)
     return n;
 }
 
+/* Whether what lies under the views is where it is to be, and nothing of it waits for the views' next picture: videos_before and pages_before have looked. */
+static bool settled(void)
+{
+    bool all = true;
+    int i;
+    for (i = 0; i < 8; i++) all = all && !g_videos[i].fresh && !g_videos[i].gone;
+    pthread_mutex_lock(&g_wv_lock);
+    for (i = 0; i < PAGES; i++) {
+        const gpage *p = &g_pages[i];
+        if (p->id) all = all && p->under == p->placed && !p->was;
+    }
+    pthread_mutex_unlock(&g_wv_lock);
+    return all;
+}
+
 /* After they were shown: those they no longer let through are hidden, and a page's window of before its new size goes. */
 static void pages_after(void)
 {
@@ -4343,11 +5328,6 @@ static void pages_after(void)
         if (!p->under && p->placed) {
             if (p->win) screen_set_window_property_iv(p->win, SCREEN_PROPERTY_VISIBLE, &hidden);
             p->placed = false;
-        }
-        if (p->holed_now) {
-            p->own = false;
-            p->moved = false;
-            p->holed_now = false;
         }
         if (p->was && (!p->under || (p->shown && p->placed))) {
             screen_destroy_window(p->was);
@@ -4369,7 +5349,7 @@ static void pages_none(void)
         if (p->was) screen_destroy_window(p->was);
         p->was = NULL;
         p->under = p->placed = p->drawn = false;
-        p->own = p->moved = p->opaque = p->holed_now = false;
+        memset(p->clear, 0, sizeof(p->clear));
     }
     pthread_mutex_unlock(&g_wv_lock);
 }
@@ -4416,8 +5396,6 @@ static bool page_let_through(gcan *c, gpage *p, float l, float t, float r, float
     int now[4], open[4];
     if (!page_fits(c, p, l, t, r, b, now) || !gpu_ready(c) || !native_ok(c)) return false;
     s = top(c);
-    if (memcmp(p->now, now, sizeof(p->now)) != 0) p->moved = true;
-    p->opaque = alpha >= 255;
     memcpy(p->now, now, sizeof(p->now));
     memcpy(open, p->now, sizeof(open));
     box_and(open, s->clip);
@@ -4432,10 +5410,47 @@ static bool page_let_through(gcan *c, gpage *p, float l, float t, float r, float
         to_gl(c, (float)open[2], (float)open[3], pos + 6);
         quad_vtx(q, pos, uv, col, ex, 1);
     }
+    {
+        /* (Drawn over everything before it there, it leaves nothing of that -- where it lies: page_alone asks whether that is all that was drawn again.) */
+        const bool whole = alpha >= 255 && !s->complex && !s->rounded;
+        if (p->drawn) p->whole = p->whole && whole && box_within(open, p->open);
+        else p->whole = whole, g_frame_other = false;
+    }
     if (!p->drawn) memcpy(p->open, open, sizeof(open));
     else box_or(p->open, open);
     p->drawn = true;
     return true;
+}
+
+/*
+ * Whether the views' window has the frame about to be shown already: of `part`, which was drawn again, nothing came but a page's place let through, and it was so when the window was last
+ * shown. A page that moves by itself -- a film in it, an animation -- has the app draw such a frame for each of its own, and the page's own window has shown that by then or does so by itself.
+ * What the window has once this one is in it is kept for the next (gpage.clear). By vietsman (pull request 11), who measured what showing them all took from the pages.
+ */
+static bool page_alone(const int *part)
+{
+    bool alone = false;
+    int i, open[4], was[4];
+    pthread_mutex_lock(&g_wv_lock);
+    for (i = 0; i < PAGES; i++) {
+        gpage *p = &g_pages[i];
+        if (g_window_new) memset(p->clear, 0, sizeof(p->clear));
+        if (!p->id) continue;
+        if (!p->drawn || !p->whole || g_frame_other) {
+            if (boxes_meet(p->clear, part)) memset(p->clear, 0, sizeof(p->clear));
+            continue;
+        }
+        alone = alone || (box_within(part, p->open) && box_within(part, p->clear) && p->win && p->under && p->placed && !memcmp(p->place, p->now, sizeof(p->place)));
+        memcpy(open, p->open, sizeof(open));
+        box_and(open, part);
+        memcpy(was, p->clear, sizeof(was));
+        box_and(was, part);
+        /* (What was so before stays, where that is more: this frame had only a part of it, or none.) */
+        if (box_within(p->clear, open) || (!box_empty(was) && !box_within(was, open))) memcpy(p->clear, open, sizeof(open));
+    }
+    g_window_new = false;
+    pthread_mutex_unlock(&g_wv_lock);
+    return alone;
 }
 
 static gwebview *webview_of(int id, bool make)
@@ -4453,6 +5468,197 @@ static gwebview *webview_of(int id, bool make)
 }
 
 /* The id's picture as the render thread last handed it over: false where there is none. (g_wv_lock held.) */
+/*
+ * Pictures that an app's OpenGL ES drew for a TextureView (megler_gfx_host.gl_memory, gl_memory_show): each a pixmap of Screen's, drawn by the views straight from there, as an EGLImage's
+ * texture, its rows from the top. Under g_wv_lock. One that its surface has given up stays while it is a texture's newest, and is let go of by the render thread, whose the texture is.
+ */
+typedef struct gmem {
+    screen_pixmap_t pix;
+    const void *px;
+    int w, h, stride;
+    EGLImageKHR image;
+    GLuint tex;                              /* the window's context's */
+    long long used;                          /* when it was last drawn by the views, or stopped being a texture's newest */
+    bool gone, refused;
+} gmem;
+static gmem *g_gmems[32];
+static struct { int id; gmem *m; unsigned version; } g_gmem_ids[8];
+#define GMEM_RESTS 34                        /* ms after that the driver may still read it: two showings of the window */
+
+static long long gmem_ms(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+static gmem *gmem_of(const void *pix)
+{
+    int i;
+    for (i = 0; i < 32; i++) if (g_gmems[i] && g_gmems[i]->pix == (screen_pixmap_t)pix) return g_gmems[i];
+    return NULL;
+}
+
+static bool gmem_newest(const gmem *m)
+{
+    int i;
+    for (i = 0; i < 8; i++) if (g_gmem_ids[i].m == m) return true;
+    return false;
+}
+
+static void gmem_forget(int id)
+{
+    int i;
+    for (i = 0; i < 8; i++)
+        if (g_gmem_ids[i].id == id && id) {
+            if (g_gmem_ids[i].m) g_gmem_ids[i].m->used = gmem_ms();
+            memset(&g_gmem_ids[i], 0, sizeof(g_gmem_ids[i]));
+        }
+}
+
+static void gmem_free(gmem *m)
+{
+    int i;
+    for (i = 0; i < 32; i++) if (g_gmems[i] == m) g_gmems[i] = NULL;
+    if (m->image != EGL_NO_IMAGE_KHR) {
+        EGLBoolean (*unmake)(EGLDisplay, EGLImageKHR) = (EGLBoolean(*)(EGLDisplay, EGLImageKHR))player_egl_resolve("eglDestroyImageKHR");
+        if (unmake) unmake(g_dpy, m->image);
+    }
+    screen_destroy_pixmap(m->pix);
+    free(m);
+}
+
+/* The render thread, its context current, after the views were shown. */
+static void gmems_settle(void)
+{
+    int i;
+    const long long now = gmem_ms();
+    pthread_mutex_lock(&g_wv_lock);
+    for (i = 0; i < 32; i++) {
+        gmem *m = g_gmems[i];
+        if (!m || !m->gone || gmem_newest(m) || now - m->used < 4 * GMEM_RESTS) continue;
+        if (m->tex) p_glDeleteTextures(1, &m->tex);
+        gmem_free(m);
+    }
+    pthread_mutex_unlock(&g_wv_lock);
+}
+
+static bool MEGLER_CB w_gl_memory_show(void *user, void *memory, int id)
+{
+    static EGLImageKHR (*make)(EGLDisplay, EGLContext, EGLenum, EGLClientBuffer, const EGLint *);
+    gmem *m;
+    int i, at = -1;
+    (void)user;
+    if (!g_window || !g_ctx || !p_glEGLImageTargetTexture2DOES || id <= 0) return false;
+    if (!make && !(make = (EGLImageKHR(*)(EGLDisplay, EGLContext, EGLenum, EGLClientBuffer, const EGLint *))player_egl_resolve("eglCreateImageKHR"))) return false;
+    pthread_mutex_lock(&g_wv_lock);
+    m = gmem_of(memory);
+    if (m && m->image == EGL_NO_IMAGE_KHR && !m->refused) {
+        m->image = make(g_dpy, EGL_NO_CONTEXT, EGL_NATIVE_PIXMAP_KHR, (EGLClientBuffer)m->pix, NULL);
+        if (m->image == EGL_NO_IMAGE_KHR) m->refused = true;
+    }
+    if (m && !m->refused) {
+        for (i = 0; i < 8; i++) if (g_gmem_ids[i].id == id) at = i;
+        for (i = 0; i < 8 && at < 0; i++) if (!g_gmem_ids[i].id) at = i;
+    }
+    if (at >= 0) {
+        gpage *p = page_of(id, false);
+        if (g_gmem_ids[at].m) g_gmem_ids[at].m->used = gmem_ms();
+        g_gmem_ids[at].id = id;
+        g_gmem_ids[at].m = m;
+        g_gmem_ids[at].version++;
+        if (p) p->shown = false;
+    }
+    pthread_mutex_unlock(&g_wv_lock);
+    return at >= 0;
+}
+
+static bool MEGLER_CB w_gl_memory_free(void *user, void *memory)
+{
+    gmem *m;
+    bool is;
+    (void)user;
+    pthread_mutex_lock(&g_wv_lock);
+    m = gmem_of(memory);
+    is = m && !gmem_newest(m) && gmem_ms() - m->used >= GMEM_RESTS;
+    pthread_mutex_unlock(&g_wv_lock);
+    return is;
+}
+
+/* Such a picture drawn in a view's place. (g_wv_lock held; lets go of it.) False: the id has none, and the lock is held still. */
+static bool gmem_draw(gcan *c, int id, const float *how, size_t how_size, float l, float t, float r, float b, int alpha)
+{
+    gmem *m = NULL;
+    int i;
+    for (i = 0; i < 8 && !m; i++)
+        if (g_gmem_ids[i].id == id && (m = g_gmem_ids[i].m)) {
+            sig_add(c, SIG_TEXTURE, how, how_size);
+            sig_add(c, SIG_TEXTURE, &g_gmem_ids[i].version, sizeof(g_gmem_ids[i].version));
+        }
+    if (!m) return false;
+    m->used = gmem_ms();
+    if (c->g) {
+        gstate *s = top(c);
+        const float *mx = s->m, a = (float)(alpha < 0 ? 0 : alpha > 255 ? 255 : alpha) / 255.0f, col[4] = { a, a, a, a }, ex[4] = { 0, 0, 0, 0 };
+        if (c->g->lost || !gpu_ready(c) || !native_ok(c)) {
+            pthread_mutex_unlock(&g_wv_lock);
+            return true;
+        }
+        if (!m->tex) {
+            batch_flush();
+            p_glGenTextures(1, &m->tex);
+            p_glActiveTexture(GL_TEXTURE2);
+            p_glBindTexture(GL_TEXTURE_2D, m->tex);
+            p_glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, (GLeglImageOES)m->image);
+            p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            p_glActiveTexture(GL_TEXTURE0);
+            {
+                const GLenum e = p_glGetError();
+                static bool said;
+                if (!said) player_log("gpu: a TextureView's frames of %dx%d drawn from the memory the app drew them in (error 0x%x)", m->w, m->h, e);
+                said = true;
+                if (e != GL_NO_ERROR) m->refused = true;
+            }
+        }
+        g_kind = K_BITMAP_BGRA;
+        if (mx[1] == 0 && mx[3] == 0 && mx[0] > 0 && mx[4] > 0) {
+            rect_cut(c, m->tex, mx[0] * l + mx[2], mx[4] * t + mx[5], mx[0] * r + mx[2], mx[4] * b + mx[5], 0, 0, 1, 1, col, ex, 1);
+        } else {
+            static const float whole[8] = { 0, 0, 1, 0, 0, 1, 1, 1 };
+            float pos[8], *q = room(c, g_prog_tex_bgra, m->tex, 1, 6);
+            quad_mapped(c, mx, l, t, r, b, pos);
+            if (q) quad_vtx(q, pos, whole, col, ex, 1);
+        }
+        g_said.native++;
+    } else {
+        /* (Onto a canvas in the memory: a view drawn into a bitmap.) */
+        const float src[4] = { 0, 0, (float)m->w, (float)m->h }, dst[4] = { l, t, r, b };
+        static uint32_t version;
+        megler_gfx_paint paint;
+        megler_gfx_image im;
+        memset(&paint, 0, sizeof(paint));
+        memset(&im, 0, sizeof(im));
+        paint.color = (uint32_t)(alpha < 0 ? 0 : alpha > 255 ? 255 : alpha) << 24;
+        paint.flags = MEGLER_GFX_FILTER_BITMAP;
+        paint.blend = MEGLER_GFX_BLEND_SRC_OVER;
+        paint.filter_mode = -1;
+        paint.miter_limit = 4;
+        paint.text_scale_x = 1;
+        im.pixels = (void *)m->px;
+        im.width = m->w;
+        im.height = m->h;
+        im.stride = m->stride;
+        im.id = 0xFFFFFF01u;
+        im.version = ++version;
+        B.draw_bitmap(NULL, c->soft, &im, src, dst, &paint);
+    }
+    pthread_mutex_unlock(&g_wv_lock);
+    return true;
+}
+
 static bool webview_get(int id, gwebview *out)
 {
     gwebview *v = webview_of(id, false);
@@ -4518,22 +5724,21 @@ static void MEGLER_CB w_draw_texture(void *user, void *canvas, int id, float l, 
     player_vframe *f;
     gwebview wv;
     gpage *p;
+    const float how[6] = { (float)id, l, t, r, b, (float)alpha };
     pthread_mutex_lock(&g_wv_lock);
     p = page_of(id, false);
     if (p && p->win && p->shown) {
         const bool fits = page_let_through(c, p, l, t, r, b, alpha);
         const bool ask = !fits && p->direct;
         if (ask) p->direct = false;
-        if (fits && p->drawn) {
-            g_frame_other = false;      /* (the hole is drawn over what came before it in its box: the views' picture there is see-through) */
-            sig_i(SIG_HOLE); sig_i(id); sig_f(l); sig_f(t); sig_f(r); sig_f(b); sig_i(alpha);
-        }
+        if (fits) sig_add(c, SIG_PAGE, how, sizeof(how));
+        else if (c == g_window) g_sig_vague = true;
         pthread_mutex_unlock(&g_wv_lock);
         if (ask) megler_redraw();
         return;
     }
-    g_frame_other = true;
-    sig_i(SIG_TEXTURE); sig_i(id); sig_f(l); sig_f(t); sig_f(r); sig_f(b); sig_i(alpha);
+    if (c == g_window) g_frame_other = true;
+    if (gmem_draw(c, id, how, sizeof(how), l, t, r, b, alpha)) return;
     if (webview_get(id, &wv)) {
         if (p) {
             int box[4];
@@ -4541,7 +5746,14 @@ static void MEGLER_CB w_draw_texture(void *user, void *canvas, int id, float l, 
             if (p->fit >= PAGE_AGAIN) p->direct = true;
         }
         pthread_mutex_unlock(&g_wv_lock);
-        if (c->g && !c->g->lost && gpu_ready(c) && native_ok(c)) webview_draw(c, &wv, l, t, r, b, alpha);
+        sig_add(c, SIG_TEXTURE, how, sizeof(how));
+        sig_add(c, SIG_TEXTURE, &wv.version, sizeof(wv.version));
+        if (c->g && !c->g->lost && gpu_ready(c) && native_ok(c)) {
+            webview_draw(c, &wv, l, t, r, b, alpha);
+            /* (The page's own thread may draw into the texture again, or let go of it: not kept waiting.) */
+            batch_flush();
+            rec_run_all();
+        }
         return;
     }
     pthread_mutex_unlock(&g_wv_lock);
@@ -4590,17 +5802,14 @@ static void MEGLER_CB w_draw_texture(void *user, void *canvas, int id, float l, 
                 if (!v->holed) memset(v->open, 0, sizeof(v->open));
                 box_or(v->open, open);
                 v->holed = true;
-                g_frame_other = true;
-                sig_i(SIG_HOLE); sig_i(id);
-                sig_add(place, 4 * sizeof(int));
-                sig_i(alpha);
+                sig_add(c, SIG_HOLE, how, sizeof(how));
                 player_video_release(f);
                 return;
             }
         }
+        if (c == g_window) g_sig_vague = true;       /* (its newest picture, whatever was drawn before) */
         if (video_tex(f)) {
             g_kind = K_VIDEO;
-            sig_i(SIG_TEXTURE); sig_i(id); sig_f(l); sig_f(t); sig_f(r); sig_f(b); sig_i(alpha);
             if (upright) {
                 rect_cut(c, f->tex, x0, y0, x1, y1, 0, 0, 1, 1, col, ex, 1);
             } else {
@@ -4618,7 +5827,6 @@ static void MEGLER_CB w_draw_texture(void *user, void *canvas, int id, float l, 
         player_video_release(f);
         return;
     }
-    g_sig_over = true;                       /* (drawn another way: what the frame drew is not known here) */
     {
         /* Onto a canvas in the memory (a view drawn into a bitmap): the picture made B, G, R, A. */
         const float src[4] = { 0, 0, (float)f->w, (float)f->h }, dst[4] = { l, t, r, b };
@@ -4675,6 +5883,7 @@ static bool MEGLER_CB w_texture_frame(void *user, int id, void *share_handle, in
     }
     pthread_mutex_lock(&g_wv_lock);
     webview_forget(id);
+    gmem_forget(id);
     pthread_mutex_unlock(&g_wv_lock);
     player_video_forget(id);
     return true;
@@ -4815,6 +6024,74 @@ static void MEGLER_CB w_gl_window_gone(void *user, void *window)
     pthread_mutex_unlock(&g_glayers_lock);
 }
 
+/*
+ * megler_gfx_host.gl_memory: a pixmap of Screen's. OpenGL ES draws on it, and its memory has the frame 3 ms later (720 x 720 on a Leap, probe/pixmapsurf.c), where glReadPixels of a pbuffer takes 100 to 150.
+ */
+static void *MEGLER_CB w_gl_memory(void *user, int width, int height, int alpha, const void **pixels, int *stride)
+{
+    const int usage = SCREEN_USAGE_OPENGL_ES2 | SCREEN_USAGE_NATIVE | SCREEN_USAGE_READ, format = alpha > 0 ? SCREEN_FORMAT_RGBA8888 : SCREEN_FORMAT_RGBX8888, size[2] = { width, height };
+    screen_pixmap_t p = NULL;
+    screen_buffer_t b = NULL;
+    void *px = NULL;
+    (void)user;
+    if (width <= 0 || height <= 0 || width > 4096 || height > 4096 || screen_create_pixmap(&p, g_player.ctx) != 0) return NULL;
+    screen_set_pixmap_property_iv(p, SCREEN_PROPERTY_USAGE, &usage);
+    screen_set_pixmap_property_iv(p, SCREEN_PROPERTY_FORMAT, &format);
+    screen_set_pixmap_property_iv(p, SCREEN_PROPERTY_BUFFER_SIZE, size);
+    if (screen_create_pixmap_buffer(p) != 0 || screen_get_pixmap_property_pv(p, SCREEN_PROPERTY_RENDER_BUFFERS, (void **)&b) != 0
+        || screen_get_buffer_property_pv(b, SCREEN_PROPERTY_POINTER, &px) != 0 || screen_get_buffer_property_iv(b, SCREEN_PROPERTY_STRIDE, stride) != 0 || !px) {
+        player_log("gpu: no pixmap of %dx%d for OpenGL ES to draw on (errno %d)", width, height, errno);
+        screen_destroy_pixmap(p);
+        return NULL;
+    }
+    {
+        gmem *m = (gmem *)calloc(1, sizeof(*m));
+        int i;
+        pthread_mutex_lock(&g_wv_lock);
+        for (i = 0; m && i < 32 && g_gmems[i]; i++) { }
+        if (m && i < 32) {
+            m->pix = p;
+            m->px = px;
+            m->w = width;
+            m->h = height;
+            m->stride = *stride;
+            g_gmems[i] = m;
+            m = NULL;
+        }
+        pthread_mutex_unlock(&g_wv_lock);
+        free(m);                             /* (No room: its frames go through the memory.) */
+    }
+    *pixels = px;
+    return p;
+}
+
+static void MEGLER_CB w_gl_memory_gone(void *user, void *memory)
+{
+    gmem *m;
+    (void)user;
+    pthread_mutex_lock(&g_wv_lock);
+    m = gmem_of(memory);
+    if (m && m->image == EGL_NO_IMAGE_KHR) gmem_free(m);
+    else if (m) m->gone = true;
+    pthread_mutex_unlock(&g_wv_lock);
+    if (!m) screen_destroy_pixmap((screen_pixmap_t)memory);
+}
+
+/* megler_gfx_host.camera_picture: one of video.c's, as a decoder has them. */
+static void *MEGLER_CB w_camera_picture(void *user, void **pool, int w, int h, uint8_t **luma, uint8_t **chroma, int *stride, void **image)
+{
+    player_vframe *f;
+    (void)user;
+    if (!player_gpu_shows() || !(f = player_video_new((player_vpool **)pool, w, h))) return NULL;
+    *luma = f->luma;
+    *chroma = f->chroma;
+    *stride = f->stride;
+    *image = (void *)f->image;
+    return f;
+}
+static void MEGLER_CB w_camera_picture_done(void *user, void *picture) { (void)user; player_video_release((player_vframe *)picture); }
+static void MEGLER_CB w_camera_pool_done(void *user, void **pool) { (void)user; player_video_pool_done((player_vpool **)pool); }
+
 /* megler_gfx_host.gl_place: before the views are shown with the place for it; or at once, where the layer shows nothing any more. */
 static void MEGLER_CB w_gl_place(void *user, int layer, int x, int y, int width, int height, int flags)
 {
@@ -4857,6 +6134,17 @@ static int glayers_before(const gcan *c, int (*holes)[4])
     glwindows_bury(false);
     pthread_mutex_unlock(&g_glayers_lock);
     return n;
+}
+
+/* Whether an OpenGL view is seen just now: where it lies is told to the screen with the views' next frame. */
+static bool glayers_on(void)
+{
+    bool on = false;
+    int k;
+    pthread_mutex_lock(&g_glayers_lock);
+    for (k = 0; k < GLAYERS; k++) on = on || g_glayers[k].on;
+    pthread_mutex_unlock(&g_glayers_lock);
+    return on;
 }
 
 /* The views' window goes: nothing is seen under it, until it is shown again. */
@@ -4926,6 +6214,7 @@ static void videos_after(int holes)
     g_ndrew[1] = g_ndrew[0];
     g_ndrew[0] = 0;
     player_video_settle(video_tex_gone);
+    gmems_settle();
 }
 
 /* The views' window goes (another canvas, base's drawing again): no video is under it. */
@@ -4946,12 +6235,15 @@ EGLDisplay player_gpu_display(void) { return g_dpy; }
 
 static bool MEGLER_CB w_draw_canvas(void *user, void *canvas, void *source, const float *src, const float *dst, const megler_gfx_paint *paint)
 {
-    g_frame_other = true;
-    sig_i(SIG_CANVAS); sig_p(source);
-    if (src) sig_add(src, 4 * sizeof(float));
-    if (dst) sig_add(dst, 4 * sizeof(float));
-    sig_paint(paint);
     gcan *c = C, *from = (gcan *)source;
+    if (c == g_window) g_frame_other = true;
+    {
+        const void *from_p = source;
+        sig_add(c, SIG_CANVAS, &from_p, sizeof(from_p));
+        if (src) sig_add(c, SIG_CANVAS, src, 4 * sizeof(float));
+        if (dst) sig_add(c, SIG_CANVAS, dst, 4 * sizeof(float));
+        sig_paint(c, paint, NULL);
+    }
     /* (On the GPU, or from one: not done here, and the layer draws the source's memory as a bitmap.) */
     if (c->g || (from && from->g) || !B.draw_canvas) return false;
     return B.draw_canvas(user, c->soft, from ? from->soft : NULL, src, dst, paint);
@@ -5063,8 +6355,7 @@ static bool MEGLER_CB w_present(void *user, void *canvas, int x, int y, int widt
             if (g_ctx != EGL_NO_CONTEXT && current()) gone_settle();
             if ((g_ctx != EGL_NO_CONTEXT ? window_fit(c->w, c->h) : window_make(c->w, c->h)) && current() && to_gpu(c)) {
                 g_window = c;
-                g_covers = true;
-                g_sig_shown_ok = false;
+                g_covers = g_window_new = true;
             } else {
                 player_log("gpu: the window stays drawn by base");
                 g_failed = true;
@@ -5075,51 +6366,37 @@ static bool MEGLER_CB w_present(void *user, void *canvas, int x, int y, int widt
         float pos[8] = { -1, 1, 1, 1, -1, -1, 1, -1 }, uv[8] = { 0, 0, 1, 0, 0, 1, 1, 1 }, col[4] = { 1, 1, 1, 1 };
         long long t0 = now_us(), t1;
         int part[4] = { x, y, x + width, y + height }, gl[GLAYERS][4], holes, i;
+        bool same, again;
+        uint64_t sig = 0;
         if (width <= 0 || height <= 0) part[0] = part[1] = 0, part[2] = c->w, part[3] = c->h;
-        /*
-         * A frame of the views' that drew nothing but a WebView's hole, where the page's own window already has the frame
-         * (the WebView's render thread swapped it into its own window): the views' window shows the same picture as before,
-         * the hole see-through, so it is neither drawn nor swapped -- the page's own window shows the new frame by itself.
-         */
-        if ((!g_frame_other || sig_same_shown()) && !g_covers && g_see_through && !player_shot_wanted() && !box_empty(part)) {
-            int k, skip = -1;
-            pthread_mutex_lock(&g_wv_lock);
-            for (k = 0; k < PAGES; k++) {
-                gpage *pr = &g_pages[k];
-                if (!pr->id || !pr->win || !pr->shown || !pr->under || !pr->placed || !pr->drawn || !pr->own || pr->moved || !pr->opaque || box_empty(pr->open)) continue;
-                if (part[0] >= pr->open[0] && part[1] >= pr->open[1] && part[2] <= pr->open[2] && part[3] <= pr->open[3]) {
-                    skip = k;
-                    break;
-                }
-            }
-            if (skip >= 0) {
-                static unsigned said;
-                gpage *pr = &g_pages[skip];
-                if (said < 5) {
-                    said++;
-                    if (g_frame_other)
-                        player_log("gpu: the views' frame not shown: what it draws is what was shown last, the WebView's hole %d,%d-%d,%d (part %d,%d-%d,%d) has the frame", pr->open[0], pr->open[1], pr->open[2], pr->open[3], part[0], part[1], part[2], part[3]);
-                    else
-                        player_log("gpu: the views' frame not shown: only the WebView's hole %d,%d-%d,%d (part %d,%d-%d,%d), its own window has the frame", pr->open[0], pr->open[1], pr->open[2], pr->open[3], part[0], part[1], part[2], part[3]);
-                }
-                box_or(pr->hole, pr->open);
-                pr->holed_now = true;
-                pr->drawn = false;
-                pthread_mutex_unlock(&g_wv_lock);
-                g_skipped++;
-                pages_after();
-                gone_settle();
-                said_maybe();
-                player_turn_shown();
-                pthread_mutex_unlock(&g_lock);
-                return true;
-            }
-            pthread_mutex_unlock(&g_wv_lock);
-        }
         batch_flush();
+        rec_run_all();
         tiling_end();
+        if (!g_sig_vague && width > 0 && height > 0) sig = mix(g_sig, part, sizeof(part));
+        again = sig && sig == g_sig_shown && !g_window_new;
+        same = page_alone(part);
+        g_frame_other = true;
         holes = videos_before(c, part, gl);
         g_frame_new = true;
+        again = again && !same && settled() && !g_covers && !glayers_on() && g_see_through == (holes != 0) && capsule_now() == g_capsule_shown && !player_shot_wanted();
+        if (again) {
+            static bool said;
+            if (!said) player_log("gpu: a frame of the views' not shown: it draws what the one shown last drew (%d,%d-%d,%d)", part[0], part[1], part[2], part[3]);
+            said = true;
+            g_skipped++;
+            g_again++;
+            ok = true;
+            goto shown;
+        }
+        same = same && !g_covers && g_see_through && !glayers_on() && capsule_now() == g_capsule_shown && !player_shot_wanted();
+        if (same) {
+            static bool said;
+            if (!said) player_log("gpu: a frame of the views' not shown: a page's place alone was drawn in it (%d,%d-%d,%d), and the window had it", part[0], part[1], part[2], part[3]);
+            said = true;
+            g_skipped++;
+            ok = true;
+            goto shown;
+        }
         if (g_timing < 0) {
             struct stat st;
             g_timing = stat("/accounts/1000/shared/misc/megler/flags/gfx-gpu-timing", &st) == 0;
@@ -5176,6 +6453,7 @@ static bool MEGLER_CB w_present(void *user, void *canvas, int x, int y, int widt
             p_glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
         }
         capsule_draw();
+        g_capsule_shown = capsule_now();
         if (g_timing) {
             long long f0 = now_us();
             p_glFinish();
@@ -5193,7 +6471,8 @@ static bool MEGLER_CB w_present(void *user, void *canvas, int x, int y, int widt
         t1 = now_us();
         ok = p_eglSwapBuffers(g_dpy, g_surf) == EGL_TRUE;
         if (!ok) player_log("gpu: the swap failed (EGL error 0x%x)", p_eglGetError());
-        if (ok) sig_shown_take();
+        if (!ok) g_window_new = true;
+        g_sig_shown = ok ? sig : 0;
         g_said.swap_ms += (double)(now_us() - t1) / 1000.0;
         g_said.show_ms += (double)(now_us() - t0) / 1000.0;
         g_said.frames++;
@@ -5206,9 +6485,12 @@ static bool MEGLER_CB w_present(void *user, void *canvas, int x, int y, int widt
             g_covers = false;
             player_window_covered();
         }
+    shown:
         videos_after(holes);
         pages_after();
         gone_settle();
+        agsl_make();
+        pool_trim(now_us() - POOL_KEEP);
         said_maybe();
         player_turn_shown();
     }
@@ -5276,7 +6558,15 @@ megler_gfx_host player_gpu_host(megler_gfx_host base)
         h.gl_window = w_gl_window;
         h.gl_window_shown = w_gl_window_shown;
         h.gl_window_gone = w_gl_window_gone;
+        h.gl_memory = w_gl_memory;
+        h.gl_memory_gone = w_gl_memory_gone;
+        h.gl_memory_show = w_gl_memory_show;
+        h.gl_memory_free = w_gl_memory_free;
+        h.camera_picture = w_camera_picture;
+        h.camera_picture_done = w_camera_picture_done;
+        h.camera_pool_done = w_camera_pool_done;
     }
+    if (!soft_wanted()) h.shader_program = w_shader_program;
     h.draw_canvas = w_draw_canvas;
     /* (The GPU's picture is never read back by it, and base's canvases draw into the memory.) */
     h.canvas_discard = w_canvas_free;

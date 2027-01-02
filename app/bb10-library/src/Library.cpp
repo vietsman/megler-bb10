@@ -85,6 +85,7 @@ Library::Library(QObject *parent)
     for (int i = 0; i < COMPILES; i++) m_compiles[i].process = 0;
     m_afterUpdate = m_afterUpdateOff = false;
     m_compileReady = false;
+    m_pushLooked = false;
     m_compileTimer = new QTimer(this);
     connect(m_compileTimer, SIGNAL(timeout()), this, SLOT(compileAgain()));
     m_appsRevision = 0;
@@ -110,15 +111,7 @@ Library::Library(QObject *parent)
     QDir().mkpath(shared("library"));
     forgottenRemoved();
     log(QString("library: Megler %1 started").arg(version()));
-    {
-        /* (For the first line of each app's log: a player knows no number of its own.) */
-        QFile told(shared("library/version"));
-        if (!told.open(QIODevice::ReadOnly) || told.readAll() != version().toUtf8()) {
-            told.close();
-            if (told.open(QIODevice::WriteOnly | QIODevice::Truncate)) told.write(version().toUtf8());
-        }
-        told.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ReadGroup | QFile::WriteGroup | QFile::ReadOther);
-    }
+    tellVersion();
     loadStrings();
     reload();
     readForm();
@@ -175,6 +168,17 @@ void Library::readFlags()
         else if (f.startsWith("open-")) m_openAfterInbox << f.mid(5);
         else if (f == "save-logs") queue("save-logs", "-");
     }
+}
+
+/* Megler's number for the first line of each app's log (a player knows none of its own): as the library starts, and once an update is in its place, after which this process may go on. */
+void Library::tellVersion()
+{
+    QFile told(shared("library/version"));
+    if (!told.open(QIODevice::ReadOnly) || told.readAll() != version().toUtf8()) {
+        told.close();
+        if (told.open(QIODevice::WriteOnly | QIODevice::Truncate)) told.write(version().toUtf8());
+    }
+    told.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ReadGroup | QFile::WriteGroup | QFile::ReadOther);
 }
 
 QString Library::version() const
@@ -257,20 +261,43 @@ QString Library::tn(const QString &key, int n, const QVariantMap &args) const
 
 /* -------------------------------------------------------------------------------------------------------- the list */
 
+/* What Megler read of the package's APK (library/<package>.json). Read again where the file is another: this is asked for after every step, with the user's finger on the list. */
+QVariantMap Library::described(const QString &pkg)
+{
+    const QFileInfo told(shared("library/" + pkg + ".json"));
+    const QString stamp = QString("%1 %2").arg(told.lastModified().toMSecsSinceEpoch()).arg(told.size());
+    if (m_described.value(pkg).first != stamp) m_described[pkg] = qMakePair(stamp, told.exists() ? bb::data::JsonDataAccess().load(told.filePath()).toMap() : QVariantMap());
+    return m_described.value(pkg).second;
+}
+
+static const char *const ANDROID_SETTINGS = "com.android.settings";
+
+/*
+ * An app that Megler brings in its package, but for Google's, which the settings have a choice of: Android's own Settings. "": there is none of that name, or this Megler was made without.
+ */
+static QString broughtApk(const QString &package)
+{
+    const QString own = QDir::currentPath() + "/app/native/platform-apps/AndroidSettings.apk";
+    return package == ANDROID_SETTINGS && QFile::exists(own) ? own : QString();
+}
+
+void Library::installBrought(const QString &package)
+{
+    const QString apk = broughtApk(package);
+    if (apk.isEmpty() || takes(apk)) return;
+    if (!m_broughtWanted.contains(package)) m_broughtWanted << package;
+    addFile(apk);
+}
+
 void Library::reload()
 {
-    bb::data::JsonDataAccess json;
     QDir apks(shared("apks"));
     QStringList files = apks.entryList(QStringList() << "*.apk", QDir::Files, QDir::Name);
-    QVariantList list;
+    QVariantList list, shown;
     foreach (const QString &file, files) {
         QString pkg = file.left(file.length() - 4);
         QVariantMap a;
-        /* (Read again where the file is another: this is called after every step, with the user's finger on the list.) */
-        const QFileInfo told(shared("library/" + pkg + ".json"));
-        const QString stamp = QString("%1 %2").arg(told.lastModified().toMSecsSinceEpoch()).arg(told.size());
-        if (m_described.value(pkg).first != stamp) m_described[pkg] = qMakePair(stamp, json.load(told.filePath()).toMap());
-        const QVariantMap r = m_described.value(pkg).second;
+        const QVariantMap r = described(pkg);
         QFile home(shared("library/" + pkg + ".home"));
         a["package"] = pkg;
         a["label"] = r.value("label", pkg).toString().isEmpty() ? pkg : r.value("label", pkg).toString();
@@ -302,14 +329,35 @@ void Library::reload()
         a["state"] = st;
         list << a;
     }
-    if (list != m_apps) m_appsRevision++;
+    /*
+     * Android's Settings stay in the list where they are not in the library, as an app that is not installed, and are installed from there: put in once by themselves, they were gone for
+     * good once they had been taken away, and nobody could have them back. (What is said of them: megler-lib.sh, brought_told.)
+     */
+    shown = list;
+    if (!files.contains(QString(ANDROID_SETTINGS) + ".apk") && !broughtApk(ANDROID_SETTINGS).isEmpty()) {
+        const QVariantMap r = described(ANDROID_SETTINGS);
+        const QString icon = shared(QString("library/") + ANDROID_SETTINGS + ".png");
+        QVariantMap a;
+        int at = 0;
+        a["package"] = ANDROID_SETTINGS;
+        a["label"] = r.value("label").toString().isEmpty() ? QString("Settings") : r.value("label").toString();
+        a["version"] = r.value("versionName").toString();
+        a["icon"] = QFile::exists(icon) ? QString("file://") + icon : QString("asset:///images/android.png");
+        a["home"] = a["read"] = a["runnable"] = false;
+        a["brought"] = true;
+        a["state"] = t("library.notInstalled");
+        while (at < shown.size() && shown.at(at).toMap().value("package").toString() < ANDROID_SETTINGS) at++;
+        shown.insert(at, a);
+    }
+    if (shown != m_shown) m_appsRevision++;
     m_apps = list;
+    m_shown = shown;
     emit appsChanged();
 }
 
 QVariantMap Library::app(const QString &package) const
 {
-    foreach (const QVariant &v, m_apps)
+    foreach (const QVariant &v, m_shown)
         if (v.toMap().value("package").toString() == package) return v.toMap();
     return QVariantMap();
 }
@@ -391,7 +439,8 @@ void Library::open(const QString &package)
     QVariantMap a = app(package);
     if (!a.value("home").toBool()) {
         m_launchAfterHome << package;
-        installHome(package);
+        if (a.value("brought").toBool()) installBrought(package);
+        else installHome(package);
         return;
     }
     bb::system::InvokeRequest req;
@@ -576,6 +625,7 @@ void Library::next()
             emit appsChanged();
         }
         if (!m_proc && m_compileReady) compileMissing();
+        if (!m_proc) pushLook();
         return;
     }
     m_current = m_queue.takeFirst();
@@ -689,6 +739,7 @@ void Library::onFinished(int code, QProcess::ExitStatus status)
     }
     if (s.what == "put-in-place" && ok) putInPlace();
     if (s.what == "home-same") afterUpdateSame(m_out);
+    if (s.what == "push" && s.arg == "on" && ok) pushBegin();
     if (s.what == "put-in-place" && !ok) {
         /* (What a start does first is still to be done where it began with this.) */
         m_otaNotInPlace = true;
@@ -717,6 +768,8 @@ void Library::onFinished(int code, QProcess::ExitStatus status)
     /* (Google Play services and Play Store, taken in, go on to the home screen.) */
     if (s.what == "import" && ok && (pkg == "com.google.android.gms" || pkg == "com.android.vending") && setting("megler.googlePlay") == "yes")
         googlePlayTick();
+    /* (And so does what was asked for of Megler's own.) */
+    if (s.what == "import" && s.arg == broughtApk(ANDROID_SETTINGS) && m_broughtWanted.removeAll(ANDROID_SETTINGS) && ok) queue("home", ANDROID_SETTINGS);
     if (s.what == "inbox") {
         googlePlayTick();
         if (m_otaAtStart) {
@@ -776,6 +829,12 @@ QString Library::setting(const QString &key) const
     return QString();
 }
 
+/* The settings' file to be written anew. (One that root made -- a kit's script, somebody's own hand over SSH -- is not Megler's to write, but it is to take away: nothing that was set was kept, on the Leap.) */
+static bool writable(QFile &f)
+{
+    return f.open(QIODevice::WriteOnly | QIODevice::Truncate) || (f.remove() && f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+}
+
 void Library::setSetting(const QString &key, const QString &value)
 {
     QFile f(shared("settings.ini"));
@@ -791,7 +850,7 @@ void Library::setSetting(const QString &key, const QString &value)
         f.close();
     }
     if (!value.isEmpty()) lines << key + "=" + value;
-    if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+    if (writable(f)) {
         QTextStream out(&f);
         out.setCodec("UTF-8");
         foreach (const QString &l, lines) out << l << "\n";
@@ -818,7 +877,7 @@ void Library::forgetSettings(const QString &package)
         else if (!line.trimmed().isEmpty()) lines << line;
     }
     f.close();
-    if (!any || !f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return;
+    if (!any || !writable(f)) return;
     foreach (const QString &l, lines) f.write((l + "\n").toUtf8());
 }
 

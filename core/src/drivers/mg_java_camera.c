@@ -736,6 +736,61 @@ bool mg_jcamera_render_view(mg_jcamera *c, void *bgra, i32 width, i32 height, i3
     return ok;
 }
 
+/* A row of an NV12 picture mirrored: its bytes the other way round, which a row of V, U pairs is U, V pairs by. */
+static void row_mirrored(const u8 *from, u8 *to, i32 w)
+{
+    i32 x = 0;
+#if defined(__ARM_NEON__) || defined(__ARM_NEON)
+    for (; x + 16 <= w; x += 16) {
+        const uint8x16_t v = vrev64q_u8(vld1q_u8(from + w - 16 - x));
+        vst1q_u8(to + x, vcombine_u8(vget_high_u8(v), vget_low_u8(v)));
+    }
+#endif
+    for (; x < w; x++) to[x] = from[w - 1 - x];
+}
+
+void mg_jcamera_nv12_of(const u8 *nv21, i32 w, i32 h, bool mirror, u8 *luma, u8 *chroma, i32 stride)
+{
+    const u8 *vu = nv21 + (size_t)w * (size_t)h;
+    i32 y, x;
+    for (y = 0; y < h; y++) {
+        if (mirror) row_mirrored(nv21 + (size_t)y * (size_t)w, luma + (size_t)y * (size_t)stride, w);
+        else memcpy(luma + (size_t)y * (size_t)stride, nv21 + (size_t)y * (size_t)w, (size_t)w);
+    }
+    for (y = 0; y < h / 2; y++) {
+        const u8 *from = vu + (size_t)y * (size_t)w;
+        u8 *to = chroma + (size_t)y * (size_t)stride;
+        if (mirror) {
+            row_mirrored(from, to, w);
+            continue;
+        }
+        x = 0;
+#if defined(__ARM_NEON__) || defined(__ARM_NEON)
+        for (; x + 16 <= w; x += 16) vst1q_u8(to + x, vrev16q_u8(vld1q_u8(from + x)));
+#endif
+        for (; x + 2 <= w; x += 2) {
+            to[x] = from[x + 1];
+            to[x + 1] = from[x];
+        }
+    }
+}
+
+bool mg_jcamera_nv12(mg_jcamera *c, bool view, bool mirror, u8 *luma, u8 *chroma, i32 stride, i32 w, i32 h)
+{
+    bool ok;
+    if (!c || (w & 1) || (h & 1) || stride < w) return false;
+    if (!view) {
+        if (!c->held.data || c->held.width != w || c->held.height != h) return false;
+        mg_jcamera_nv12_of(c->held.data, w, h, mirror, luma, chroma, stride);
+        return true;
+    }
+    mg_lock_acquire(&c->view_lock);
+    ok = c->view.data && c->view.width == w && c->view.height == h;
+    if (ok) mg_jcamera_nv12_of(c->view.data, w, h, mirror, luma, chroma, stride);
+    mg_lock_release(&c->view_lock);
+    return ok;
+}
+
 /* The picture held for a view: width << 16 | height, 0 where none was. */
 i32 mg_jcamera_view_size(mg_jcamera *c)
 {

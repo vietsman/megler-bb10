@@ -54,13 +54,14 @@ Page {
             title: a.home ? megler.t("bb10.open") : megler.t("install.button")
             imageSource: a.home ? "asset:///images/open.png" : "asset:///images/install.png"
             ActionBar.placement: ActionBarPlacement.Signature
-            enabled: a.runnable == true
-            onTriggered: megler.open(pkg)
+            enabled: a.brought ? !megler.busy : a.runnable == true
+            onTriggered: a.brought ? megler.installBrought(pkg) : megler.open(pkg)
         },
         ActionItem {
             title: megler.t("bb10.settings")
             imageSource: "asset:///images/settings.png"
             ActionBar.placement: ActionBarPlacement.OnBar
+            enabled: !a.brought
             onTriggered: {
                 var p = appSettingsDef.createObject();
                 p.pkg = pkg;
@@ -125,7 +126,16 @@ Page {
                 multiline: true
                 textStyle.color: Color.Red
             }
+            // An app that Megler brings and the library has not (Android's Settings): there is nothing to do with it but this.
+            Button {
+                visible: a.brought == true
+                text: megler.t("install.button")
+                horizontalAlignment: HorizontalAlignment.Fill
+                enabled: !megler.busy
+                onClicked: megler.installBrought(pkg)
+            }
             Header {
+                visible: !a.brought
                 title: megler.t("app.manage.section")
             }
             // What its files take, as its own app last measured them going out of sight (the player's storage.txt);
@@ -141,6 +151,7 @@ Page {
                 }
             }
             Container {
+                visible: !a.brought
                 layout: StackLayout {
                     orientation: LayoutOrientation.LeftToRight
                 }
@@ -182,6 +193,7 @@ Page {
                 }
             }
             Button {
+                visible: !a.brought
                 text: a.home != true && a.archived == true ? megler.t("bb10.unarchive") : megler.t("bb10.uninstallHome")
                 focusAutoShow: FocusAutoShow.None
                 enabled: a.home == true || a.archived == true
@@ -199,6 +211,7 @@ Page {
                 }
             }
             Button {
+                visible: !a.brought
                 text: megler.t("app.uninstallApp")
                 focusAutoShow: FocusAutoShow.None
                 enabled: a.home == true
@@ -212,14 +225,18 @@ Page {
                 }
             }
             Header {
+                visible: !a.brought
                 title: megler.t("app.restore.section")
             }
             Label {
+                visible: !a.brought
                 multiline: true
                 text: megler.tf("app.restore.description", { "app": a.label })
+                textStyle.base: SystemDefaults.TextStyles.SubtitleText
             }
             Container {
                 id: restoreBox
+                visible: !a.brought
                 function fill() {
                     removeAll();
                     addRow(restoreBox, megler.t("app.restore.internal"), "/data/data/" + pkg + "/", 150);
@@ -228,6 +245,7 @@ Page {
                 }
             }
             Label {
+                visible: !a.brought
                 multiline: true
                 text: megler.t("app.restore.note")
                 textStyle.base: SystemDefaults.TextStyles.SubtitleText
@@ -235,6 +253,7 @@ Page {
             // The app's own data from a ZIP (the W10M shell's installDataZip): its private files under data/data (kept
             // in put-data and laid in at its next start), and its Android/obb and Android/data on the shared storage.
             Button {
+                visible: !a.brought
                 text: megler.t("app.restore")
                 focusAutoShow: FocusAutoShow.None
                 horizontalAlignment: HorizontalAlignment.Fill
@@ -247,10 +266,12 @@ Page {
                 }
             }
             Header {
+                visible: !a.brought
                 title: megler.t("app.about")
             }
             Container {
                 id: aboutBox
+                visible: !a.brought
                 function fill() {
                     removeAll();
                     addRow(aboutBox, megler.t("app.about.version"), (a.version || "") + " (" + (a.versionCode || "") + ")");
@@ -264,6 +285,7 @@ Page {
                 onCreationCompleted: fill()
             }
             Label {
+                visible: !a.brought
                 multiline: true
                 text: megler.t("bb10.home.footer")
                 textStyle.base: SystemDefaults.TextStyles.SubtitleText

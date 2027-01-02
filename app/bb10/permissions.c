@@ -19,6 +19,7 @@
 #include "player.h"
 
 #include <bps/dialog.h>
+#include <errno.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,20 +29,26 @@
 #include <unistd.h>
 
 #define SHARED_DIR "/accounts/1000/shared/misc/megler"
+#ifndef QUESTION_S
+#define QUESTION_S 120      /* how long a question waits for the user (tools/test-permissions.c has less) */
+#endif
 
 static char g_package[256], g_label[256];
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_answered = PTHREAD_COND_INITIALIZER;
 static char g_asked_group[64];          /* the question waiting for the main loop, "" for none */
-static int g_answer;                    /* -1 while it waits; 1 allow, 0 don't */
+static int g_answer;                    /* -1 while it waits; 1 allow, 0 don't, UNSHOWN where BlackBerry shows no dialog */
+#define UNSHOWN (-2)
 static unsigned g_answers;              /* how many questions were answered, and the last answer: for a thread that wanted to ask the same */
 static int g_answer_last;
 static dialog_instance_t g_dialog;
+static unsigned g_question, g_dialog_question;  /* which question waits, and which one g_dialog asks: a dialog nobody answered goes before the next is shown */
 static char g_this_run[32][64];         /* "ask every time" groups answered yes in this run */
 /* "Allow USB debugging?" (megler_system_host.adb_key): the question waiting for the main loop, its dialog and answer. */
 static char g_adb_text[1024];           /* "" for none */
 static int g_adb_answer;                /* -1 while it waits; 0 no, 1 once, 2 always */
 static dialog_instance_t g_adb_dialog;
+static unsigned g_adb_question, g_adb_dialog_question;
 static int g_this_run_n;
 
 void player_permissions_app(const char *package, const char *label)
@@ -113,13 +120,26 @@ void player_replace(char *s, size_t cap, const char *word, const char *value)
     snprintf(s, cap, "%s", tmp);
 }
 
+/* A dialog whose question is over with no answer (two minutes went by, or the system took it away unanswered) goes: a late touch of it would answer another question. */
+static void drop(dialog_instance_t *d, bool over, const char *what)
+{
+    if (!*d || !over) return;
+    dialog_cancel(*d);
+    dialog_destroy(*d);
+    *d = NULL;
+    player_log("%s: nobody answered, the question is taken away", what);
+}
+
 /* "Allow USB debugging?", on the main loop: Don't allow, Allow once, Always allow, as Android's SystemUI asks it. */
 static void adb_apply(void)
 {
     char text[1024], title[128], no[64], once[64], always[64];
+    unsigned question;
     pthread_mutex_lock(&g_lock);
     snprintf(text, sizeof(text), "%s", g_adb_text);
+    question = g_adb_question;
     pthread_mutex_unlock(&g_lock);
+    drop(&g_adb_dialog, !text[0] || question != g_adb_dialog_question, "adb");
     if (!text[0] || g_adb_dialog || g_dialog) return;
     player_text("adb.title", "Allow USB debugging?", title, sizeof(title));
     player_text("adb.deny", "Don't allow", no, sizeof(no));
@@ -135,6 +155,7 @@ static void adb_apply(void)
         g_adb_dialog = NULL;
         return;
     }
+    g_adb_dialog_question = question;
     dialog_set_title_text(g_adb_dialog, title);
     dialog_set_alert_message_text(g_adb_dialog, text);
     dialog_add_button(g_adb_dialog, no, true, NULL, true);
@@ -145,14 +166,28 @@ static void adb_apply(void)
     player_log("adb: asked the user: %s", text);
 }
 
+/* BlackBerry shows no dialog: the app hears no at once and not two minutes later, and nothing is kept, as nobody was asked. */
+static void unshown(const char *group)
+{
+    player_log("permission: %s: BlackBerry shows no dialog (%s), the user was not asked", group, strerror(errno));
+    pthread_mutex_lock(&g_lock);
+    g_answer = UNSHOWN;
+    g_asked_group[0] = 0;
+    pthread_cond_broadcast(&g_answered);
+    pthread_mutex_unlock(&g_lock);
+}
+
 /* The question, on the main loop (the BPS thread): a dialog with Allow and Don't allow. */
 void player_permissions_apply(void)
 {
     char group[64], key[128], question[1024], allow[64], deny[64];
-    adb_apply();
+    unsigned number;
     pthread_mutex_lock(&g_lock);
     snprintf(group, sizeof(group), "%s", g_asked_group);
+    number = g_question;
     pthread_mutex_unlock(&g_lock);
+    drop(&g_dialog, !group[0] || number != g_dialog_question, "permission");
+    adb_apply();
     if (g_adb_dialog) return;
     if (!group[0] || g_dialog) return;
     snprintf(key, sizeof(key), "permission.%s.question", group);
@@ -162,19 +197,21 @@ void player_permissions_apply(void)
     player_text("permissions.ask.deny", "Don't allow", deny, sizeof(deny));
     dialog_request_events(0);
     if (dialog_create_alert(&g_dialog) != BPS_SUCCESS) {
-        pthread_mutex_lock(&g_lock);
-        g_answer = 0;
-        g_asked_group[0] = 0;
-        pthread_cond_broadcast(&g_answered);
-        pthread_mutex_unlock(&g_lock);
         g_dialog = NULL;
+        unshown(group);
         return;
     }
+    g_dialog_question = number;
     dialog_set_alert_message_text(g_dialog, question);
     dialog_add_button(g_dialog, deny, true, NULL, true);
     dialog_add_button(g_dialog, allow, true, NULL, true);
     dialog_set_cancel_required(g_dialog, true);
-    dialog_show(g_dialog);
+    if (dialog_show(g_dialog) != BPS_SUCCESS) {
+        dialog_destroy(g_dialog);
+        g_dialog = NULL;
+        unshown(group);
+        return;
+    }
     player_log("permission: asked %s of the user: %s", group, question);
 }
 
@@ -208,8 +245,8 @@ bool player_permissions_event(bps_event_t *ev)
     return true;
 }
 
-/* Asks the user from the app's thread: the main loop shows it; the answer, or no after two minutes. */
-static bool ask_user(const char *group)
+/* Asks the user from the app's thread: the main loop shows it; 1 allow, 0 don't, less where nobody answered in two minutes or could be asked. */
+static int ask_user(const char *group)
 {
     struct timespec until;
     int answer;
@@ -222,20 +259,25 @@ static bool ask_user(const char *group)
         if (same && g_answers != before) {
             answer = g_answer_last;
             pthread_mutex_unlock(&g_lock);
-            return answer == 1;
+            return answer;
         }
     }
     snprintf(g_asked_group, sizeof(g_asked_group), "%s", group);
+    g_question++;
     g_answer = -1;
     player_wake();
     clock_gettime(CLOCK_REALTIME, &until);
-    until.tv_sec += 120;
-    while (g_answer < 0)
+    until.tv_sec += QUESTION_S;
+    while (g_answer == -1)
         if (pthread_cond_timedwait(&g_answered, &g_lock, &until) != 0) break;
     answer = g_answer;
     g_asked_group[0] = 0;
+    if (answer < 0) {
+        pthread_cond_broadcast(&g_answered);    /* (a thread that waits for its own turn) */
+        player_wake();                          /* (and the main loop, which takes the dialog away) */
+    }
     pthread_mutex_unlock(&g_lock);
-    return answer == 1;
+    return answer;
 }
 
 static bool flag_set(const char *name)
@@ -266,18 +308,20 @@ static int MEGLER_CB s_permission(void *user, const char *group, bool ask)
         for (i = 0; i < g_this_run_n; i++) if (!strcmp(g_this_run[i], group)) break;
         if (i < g_this_run_n) r = MEGLER_PERMISSION_GRANTED;
         else if (!ask) r = MEGLER_PERMISSION_UNDECIDED;
-        else if (ask_user(group)) {
+        else if (ask_user(group) == 1) {
             if (g_this_run_n < 32) snprintf(g_this_run[g_this_run_n++], 64, "%s", group);
             r = MEGLER_PERMISSION_GRANTED;
         } else r = MEGLER_PERMISSION_DENIED;
     } else if (!ask) {
         r = !strcmp(kept, "denied") ? MEGLER_PERMISSION_DENIED : MEGLER_PERMISSION_UNDECIDED;
     } else {
-        bool yes = ask_user(group);
+        const int answer = ask_user(group);
+        const bool yes = answer == 1;
         char full[300];
         snprintf(full, sizeof(full), "app.%s.permission.%s", g_package, group);
-        player_setting_set(full, yes ? "granted" : !strcmp(kept, "denied") ? "denied-fixed" : "denied");
-        r = yes ? MEGLER_PERMISSION_GRANTED : !strcmp(kept, "denied") ? MEGLER_PERMISSION_DENIED_FIXED : MEGLER_PERMISSION_DENIED;
+        /* (Where nobody answered nothing is kept: it is no for now, and asked again the next time. It was kept as the user's no, and the second one for good.) */
+        if (answer >= 0) player_setting_set(full, yes ? "granted" : !strcmp(kept, "denied") ? "denied-fixed" : "denied");
+        r = yes ? MEGLER_PERMISSION_GRANTED : answer >= 0 && !strcmp(kept, "denied") ? MEGLER_PERMISSION_DENIED_FIXED : MEGLER_PERMISSION_DENIED;
     }
     player_log("permission: %s%s: %s (kept: %s)", group, ask ? ", asked" : "", r == MEGLER_PERMISSION_GRANTED ? "granted" : r == MEGLER_PERMISSION_UNDECIDED ? "undecided" : r == MEGLER_PERMISSION_DENIED ? "denied" : "denied for good",
                kept[0] ? kept : "nothing");
@@ -318,13 +362,18 @@ static int MEGLER_CB s_adb_key(void *user, const char *fingerprint, const char *
     pthread_mutex_lock(&g_lock);
     while (g_adb_text[0]) pthread_cond_wait(&g_answered, &g_lock);
     snprintf(g_adb_text, sizeof(g_adb_text), "%s", text);
+    g_adb_question++;
     g_adb_answer = -1;
     player_wake();
     clock_gettime(CLOCK_REALTIME, &until);
-    until.tv_sec += 120;
+    until.tv_sec += QUESTION_S;
     while (g_adb_answer < 0)
         if (pthread_cond_timedwait(&g_answered, &g_lock, &until) != 0) break;
     answer = g_adb_answer < 0 ? 0 : g_adb_answer;
+    if (g_adb_answer < 0) {
+        pthread_cond_broadcast(&g_answered);
+        player_wake();
+    }
     g_adb_text[0] = 0;
     pthread_mutex_unlock(&g_lock);
     player_log("adb: %s: %s", fingerprint ? fingerprint : "?", answer == 2 ? "always allowed" : answer == 1 ? "allowed once" : "not allowed");

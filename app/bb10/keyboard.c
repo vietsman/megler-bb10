@@ -49,8 +49,11 @@ static int g_kind, g_flags;               /* what k_show was last told of the fi
 static bool g_up, g_we_hid;
 static volatile bool g_field;             /* a text field has the focus: keys are text */
 static int g_shown[3] = { -1, -1, -1 };   /* what k_show was last told of it */
+static bool g_afresh;                     /* the field asked for last is to begin afresh in: the input method's to hear of (method.c) */
 static bool g_new_field, g_new_text;      /* since the last key: it is another one; the app changed what is in it */
 static char g_url[2048], g_launch[512];
+
+static bool number_keys(void);
 
 static void MEGLER_CB k_show(void *user, int kind, int flags, int enter)
 {
@@ -72,7 +75,7 @@ static void MEGLER_CB k_show(void *user, int kind, int flags, int enter)
     g_no_help = no_help;
     g_num = auto_alt;
     g_want = 1;
-    if (!(flags & MEGLER_KEYBOARD_F_AGAIN)) g_new_text = true;
+    if (!(flags & MEGLER_KEYBOARD_F_AGAIN)) g_new_text = g_afresh = true;
     flags &= ~MEGLER_KEYBOARD_F_AGAIN;
     g_kind = kind;
     g_flags = flags;
@@ -343,7 +346,7 @@ static void invoke_megler_app(const char *package)
 void player_keyboard_apply(void)
 {
     int want, vibrate, how, kind, flags;
-    bool no_help;
+    bool no_help, afresh;
     char url[2048], launch[512], restart[256];
     pthread_mutex_lock(&g_lock);
     want = g_want;
@@ -351,6 +354,8 @@ void player_keyboard_apply(void)
     kind = g_kind;
     flags = g_flags;
     no_help = g_no_help;
+    afresh = g_afresh;
+    if (want) g_afresh = false;
     vibrate = g_vibrate;
     how = g_vibrate_how;
     g_vibrate = -1;
@@ -361,9 +366,11 @@ void player_keyboard_apply(void)
     snprintf(restart, sizeof(restart), "%s", g_restart);
     g_restart[0] = 0;
     pthread_mutex_unlock(&g_lock);
+    if (want == 1 && afresh) player_method_field(kind, flags);
+    else if (want == 2) player_method_none();
     if (want == 1) {
         static int said_layout = -1, said_enter = -1, said_no_help = -1, said_kind = -1, said_flags = -1, said_alt = -1;
-        const bool auto_alt = g_num;
+        const bool auto_alt = number_keys();
         if (said_layout != (int)g_layout || said_enter != (int)g_enter || said_no_help != (int)no_help || said_kind != kind || said_flags != flags || said_alt != (int)auto_alt) {
             player_log("keyboard: kind %d, flags 0x%x: layout %d, enter %d, hints %s%s", kind, (unsigned)flags, (int)g_layout, (int)g_enter, no_help ? "off" : "on",
                        auto_alt ? ", numbers by Alt" : "");
@@ -376,11 +383,9 @@ void player_keyboard_apply(void)
         }
         /* (A number field shows the Alt sign from the moment it has the focus, as BlackBerry 10's own number fields do.) */
         {
-            static bool said_auto;
-            if (auto_alt != said_auto) {
-                said_auto = auto_alt;
-                player_capsule_state(auto_alt ? PLAYER_CAPSULE_ALT_LOCKED : PLAYER_CAPSULE_NONE);
-            }
+            static bool there;
+            if (auto_alt || there) player_capsule_state(auto_alt ? PLAYER_CAPSULE_ALT_LOCKED : PLAYER_CAPSULE_NONE);
+            there = auto_alt;
         }
         {
             /* (v2 is 10.3's, which hides the keyboard's hints; a phone without it gets the options alone.) */
@@ -479,10 +484,9 @@ static void commit_codepoints(const unsigned *c, int n)
  * Vietnamese: an app is given the letters of BlackBerry's keyboards as they are typed, and who writes to Android's Messenger in that language cannot know that Megler has a setting for it.
  */
 static telex g_telex;
-static bool telex_on(void)
+bool player_telex_wanted(void)
 {
     static int wanted = -1;
-    bool plain;
     if (wanted < 0) {
         char v[16];
         if (player_setting(NULL, "vietnamese", v, sizeof(v)) && v[0]) wanted = !strcmp(v, "telex");
@@ -492,9 +496,17 @@ static bool telex_on(void)
             bps_free(language);
             bps_free(country);
         }
-        if (wanted) player_log("keyboard: Vietnamese is typed by Telex in fields of plain text");
     }
-    if (!wanted) return false;
+    return wanted > 0;
+}
+
+static bool telex_on(void)
+{
+    static bool said;
+    bool plain;
+    if (!player_telex_wanted()) return false;
+    if (!said) player_log("keyboard: Vietnamese is typed by Telex in fields of plain text");
+    said = true;
     pthread_mutex_lock(&g_lock);
     plain = g_field && g_layout == VIRTUALKEYBOARD_LAYOUT_DEFAULT;
     pthread_mutex_unlock(&g_lock);
@@ -558,6 +570,12 @@ static void shift_said(const char *what, int flags, int mods)
 static bool row_phone(void) { return g_player.screen_w >= 1440 && g_player.screen_h >= 1440; }
 
 /*
+ * Whether the field takes numbers alone and the phone's keys have them printed as their other characters: they type those then. Not on a phone without keys, where there is no key for the sign to speak of, nor
+ * on a Passport, whose numbers are in the row on the screen.
+ */
+static bool number_keys(void) { return g_num && player_has_keys() && !row_phone(); }
+
+/*
  * What Shift and Alt have the next key be, shown while it is so: BlackBerry 10 shows it in the corner of an app whose fields its own input method types in, and no other. `shift`, `caps`, `alt`: what the key's
  * event says of them.
  */
@@ -565,7 +583,7 @@ static void capsule_say(const keytext *k, bool shift, bool caps, bool alt)
 {
     int state = PLAYER_CAPSULE_NONE;
     if (!k->keys || row_phone()) return;
-    if (k->alt == KX_ALL || g_num) state = PLAYER_CAPSULE_ALT_LOCKED;
+    if (k->alt == KX_ALL || number_keys()) state = PLAYER_CAPSULE_ALT_LOCKED;
     else if (alt || k->alt == KX_ONCE) state = PLAYER_CAPSULE_ALT;
     else if (caps || k->next == KX_ALL) state = PLAYER_CAPSULE_SHIFT_LOCKED;
     else if (shift || k->down || k->next == KX_ONCE) state = PLAYER_CAPSULE_SHIFT;
@@ -643,6 +661,7 @@ void player_keyboard_screen(screen_event_t sev)
     screen_get_event_property_iv(sev, SCREEN_PROPERTY_KEY_SYM, &sym);
     screen_get_event_property_iv(sev, SCREEN_PROPERTY_KEY_CAP, &cap);
     screen_get_event_property_iv(sev, SCREEN_PROPERTY_KEY_MODIFIERS, &mods);
+    if (player_method_key(sev)) return;
     if (flags & KEY_DOWN) player_keys_pressed();
     told = (unsigned)((flags & (KEY_SYM_VALID | KEY_SYM_VALID_EX)) && sym != -1 ? sym : cap);
     sym = player_key_norm(sym, cap);
@@ -704,7 +723,7 @@ void player_keyboard_screen(screen_event_t sev)
     }
     if (!(flags & KEY_DOWN)) return;
     if (!a_character((unsigned)sym)) return;
-    if (k->keys && (alt || k->alt != KX_SMALL || g_num)) c = alt_character(told);
+    if (k->keys && (alt || k->alt != KX_SMALL || number_keys())) c = alt_character(told);
     other = c != 0;
     if (other) keytext_other(k);
     else c = keytext_typed(k, (unsigned)sym, shift, caps, (flags & KEY_REPEAT) != 0, now, &instead);
@@ -715,7 +734,7 @@ void player_keyboard_screen(screen_event_t sev)
         with_shift = shift;
     }
     capsule_say(k, shift, caps, alt);
-    if (other) shift_said(alt ? "a key came with Alt, and types its other character" : g_num ? "a key in a number field types its Alt character" : "a key came after Alt, and types its other character", flags, mods);
+    if (other) shift_said(alt ? "a key came with Alt, and types its other character" : number_keys() ? "a key in a number field types its Alt character" : "a key came after Alt, and types its other character", flags, mods);
     else if (instead) shift_said("a letter is held, and is its capital now", flags, mods);
     else if (c && c != (unsigned)sym) shift_said(shift || caps ? "a small letter came with Shift, and is typed as its capital" : "a small letter came after Shift, and is typed as its capital", flags, mods);
     else if (c && (shift || caps)) shift_said("a character came with Shift, and is typed as it came", flags, mods);

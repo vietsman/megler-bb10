@@ -857,7 +857,7 @@ static bool wv_egl(void)
     return ok;
 }
 
-static void wv_egl_ahead_main(void *unused)
+static void MG_HOSTCB wv_egl_ahead_main(void *unused)
 {
     (void)unused;
     wv_egl();
@@ -1619,6 +1619,7 @@ void mg_java_webview_forget_egl(void)
 {
     mg_lock_acquire(&g_wv_serial);
     mg_lock_acquire(&g_egl_lock);
+    while (g_egl_state == 1) mg_cond_wait(&g_egl_done, &g_egl_lock);    /* (one under way would be taken for the new display's) */
     g_egl_state = 0;
     mg_cond_broadcast(&g_egl_done);
     mg_lock_release(&g_egl_lock);

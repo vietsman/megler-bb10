@@ -7,6 +7,8 @@ Item {
     property var preferredWidth
     property var preferredHeight
     property var layoutProperties
+    property real topMargin
+    property real bottomMargin
     property var gestureHandlers
     property list<QtObject> attachedObjects
     signal creationCompleted()

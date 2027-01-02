@@ -202,6 +202,12 @@ static void MEGLER_CB s_bitmap(void *user, void *canvas, const megler_gfx_image 
         y4[k] = m[3] * px + m[4] * py + m[5];
         bx0 = fmin(bx0, x[k]), bx1 = fmax(bx1, x[k]), by0 = fmin(by0, y4[k]), by1 = fmax(by1, y4[k]);
     }
+    /* And so is one turned by a quarter or a half, or mirrored, each pixel of it in the middle of one of the source's: a photo stood upright. */
+#define ONE(a) (fabs(fabs(a) - 1) < 1e-5)
+#define NONE(a) (fabs(a) < 1e-5)
+    if (((ONE(ux) && ONE(vy) && NONE(uy) && NONE(vx)) || (ONE(uy) && ONE(vx) && NONE(ux) && NONE(vy))) && whole((float)(ex - 0.5)) && whole((float)(ey - 0.5))) goto plain;
+#undef ONE
+#undef NONE
     if (bx0 > clip[0]) clip[0] = bx0 > 1e8 ? clip[2] : (int)ceil(bx0 - 0.5);
     if (by0 > clip[1]) clip[1] = by0 > 1e8 ? clip[3] : (int)ceil(by0 - 0.5);
     if (bx1 < clip[2]) clip[2] = bx1 < -1e8 ? clip[0] : (int)ceil(bx1 - 0.5);

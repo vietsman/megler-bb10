@@ -1931,6 +1931,7 @@ void mg_thread_set_app(mg_thread *t)
 /* (Windows' priorities are kept: the watch of starved threads lifts one kept from running.) */
 void mg_thread_priorities_off(void) { }
 void mg_thread_budgets(int normal_ms, int background_ms, int above_ms, int period_ms) { (void)normal_ms; (void)background_ms; (void)above_ms; (void)period_ms; }
+void mg_thread_budgets_apply(void) { }
 void mg_thread_base_here(void) { }
 void mg_thread_base_behind(void) { }
 void mg_thread_told(mg_thread *t, const char *name) { (void)t; (void)name; }
@@ -4229,6 +4230,8 @@ int mg_cpu_count(void)
 #if defined(_M_ARM)
 /* (Windows's kernel reads it from the processor's ID_ISAR0 for every process: a word of the shared user data.) */
 bool mg_cpu_arm_divide(void) { return IsProcessorFeaturePresent(PF_ARM_DIVIDE_INSTRUCTION_AVAILABLE) != 0; }
+/* (Not looked for yet: HKLM\\HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0 has it in words, "ARM Family 7 Model C07 Revision 5".) */
+u32 mg_cpu_arm_id(void) { return 0; }
 #endif
 
 void mg_lock_init(mg_lock *l) { InitializeSRWLock((PSRWLOCK)&l->srw); }

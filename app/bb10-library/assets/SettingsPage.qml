@@ -214,6 +214,36 @@ Page {
             }
             Label { text: megler.t("bb10.background.footer"); multiline: true; textStyle.base: SystemDefaults.TextStyles.SubtitleText }
 
+            // Google's messages for apps that are closed (ClosedApps.cpp).
+            Header { title: megler.t("bb10.push") }
+            DropDown {
+                id: push
+                property string cur: megler.setting("megler.push")
+                title: megler.t("bb10.push")
+                options: [
+                    Option { text: megler.t("bb10.push.on"); description: megler.t("bb10.push.on.detail"); value: "on"; selected: push.cur == "on" },
+                    Option { text: megler.t("bb10.push.off"); description: megler.t("bb10.push.off.detail"); value: "off"; selected: push.cur != "on" }
+                ]
+                onSelectedValueChanged: if (page.ready && selectedValue && (selectedValue == "on") != (push.cur == "on")) {
+                    push.cur = selectedValue;
+                    megler.setPush(push.cur == "on");
+                }
+            }
+            DropDown {
+                id: hub
+                property string cur: megler.setting("megler.hub")
+                title: megler.t("bb10.hub")
+                options: [
+                    Option { text: megler.t("bb10.push.on"); description: megler.t("bb10.hub.on.detail"); value: "on"; selected: hub.cur != "off" },
+                    Option { text: megler.t("bb10.push.off"); description: megler.t("bb10.hub.off.detail"); value: "off"; selected: hub.cur == "off" }
+                ]
+                onSelectedValueChanged: if (page.ready && selectedValue && (selectedValue == "off") != (hub.cur == "off")) {
+                    hub.cur = selectedValue == "off" ? "off" : "";
+                    megler.setHub(selectedValue != "off");
+                }
+            }
+            Label { text: (megler.pushState() ? megler.pushState() + ". " : "") + megler.t("bb10.push.footer"); multiline: true; textStyle.base: SystemDefaults.TextStyles.SubtitleText }
+
             // The browser web links open in, and what "Always" in "Open with" was said to (Defaults.cpp, megler.Resolver).
             Header { title: megler.t("settings.browser") }
             DropDown {

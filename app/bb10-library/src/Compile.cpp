@@ -303,7 +303,8 @@ void Library::compileNext()
     args << apk;
     if (QFileInfo(apk + ".splits").isDir()) args << "--splits" << apk + ".splits";
     args << "--data" << c.folder << "--root" << sharedPath("android") << "--compile";
-    if (!front.isEmpty()) args << "--beside" << front;
+    /* (Beside the one that asked for it, and waits; not beside one that only seems to be in front while Megler is: player_other_in_front sees to that.) */
+    if (!front.isEmpty() && m_askedBy.value(pkg) == front) args << "--beside" << front;
     if (!m_toCompile.isEmpty() || now) args << "--more";
     if (now) args << "--second";
     c.light = lightFirst(pkg);
@@ -387,19 +388,38 @@ void Library::compileAgain()
     compileMissing();
 }
 
+/* Megler on the screen, for the compiles under way (app/bb10/aot.c, player_other_in_front). */
+static void frontLock(bool now)
+{
+    static int fd = -1;
+    struct flock l;
+    if (fd < 0) fd = open(sharedPath("aot/library-front.lock").toUtf8().constData(), O_RDWR | O_CREAT, 0664);
+    if (fd < 0) return;
+    memset(&l, 0, sizeof(l));
+    l.l_type = now ? F_WRLCK : F_UNLCK;
+    l.l_whence = SEEK_SET;
+    fcntl(fd, F_SETLK, &l);
+}
+
 /* (An app that is stopped before it could say that it is not in front any more still holds its lock: the library on the screen knows better.) */
 void Library::onFront()
 {
     m_front = true;
+    frontLock(true);
     m_frontFor.start();
     handedOver();
     if (m_compileWait->isActive()) {
         m_compileWait->stop();
         compileNext();
     }
+    pushLook();
 }
 
-void Library::onBehind() { m_front = false; }
+void Library::onBehind()
+{
+    m_front = false;
+    frontLock(false);
+}
 
 /* The library is closed: the compile ends with it, by its own hand -- one that is killed counts as one that failed. */
 void Library::compileLeave()

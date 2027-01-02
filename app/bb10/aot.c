@@ -29,6 +29,7 @@
 #endif
 
 #define IN_FRONT_LOCK AOT_FOLDER "/in-front.lock"
+#define LIBRARY_LOCK AOT_FOLDER "/library-front.lock"
 #ifndef AOT_WAIT_US
 #define AOT_WAIT_US 20000
 #endif
@@ -55,10 +56,14 @@ void player_in_front(const char *package, bool now)
     if (now && pwrite(fd, package, strlen(package), 0) > 0) ftruncate(fd, (off_t)strlen(package));
 }
 
-/* Whether an app is in front, other than `beside` (NULL: any), and which. (Nothing here but calls of the system: player_compile_rests asks it with all other threads held.) */
+/*
+ * Whether an app is in front, other than `beside` (NULL: any), and which. (Nothing here but calls of the system: player_compile_rests asks it with all other threads held.) None is while Megler
+ * itself is, which has a lock of its own then (Compile.cpp): an app that the phone stopped before it could say that it is not in front any more holds its lock still. Until 0.1.0.95 a compile
+ * begun at such a moment was told to go on beside that app, and did for as long as it ran: Messenger, opened a minute after an update on a Leap, had two compiles beside it on both cores.
+ */
 bool player_other_in_front(const char *beside, char *name, size_t cap)
 {
-    static int fd = -1;
+    static int fd = -1, library = -1;
     struct flock l;
     int n;
     if (fd < 0 && (fd = open(IN_FRONT_LOCK, O_RDWR)) < 0) return false;
@@ -66,6 +71,13 @@ bool player_other_in_front(const char *beside, char *name, size_t cap)
     l.l_type = F_WRLCK;
     l.l_whence = SEEK_SET;
     if (fcntl(fd, F_GETLK, &l) != 0 || l.l_type == F_UNLCK) return false;
+    if (library >= 0 || (library = open(LIBRARY_LOCK, O_RDWR)) >= 0) {
+        struct flock m;
+        memset(&m, 0, sizeof(m));
+        m.l_type = F_WRLCK;
+        m.l_whence = SEEK_SET;
+        if (fcntl(library, F_GETLK, &m) == 0 && m.l_type != F_UNLCK) return false;
+    }
     n = (int)pread(fd, name, cap - 1, 0);
     name[n > 0 ? n : 0] = 0;
     return !beside || strcmp(name, beside) != 0;

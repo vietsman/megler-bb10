@@ -15,6 +15,7 @@ own licence; the texts are in `licenses/`. Where a licence asks for the source, 
 | libjpeg-turbo 1.5.3: JPEG | IJG, BSD-3, zlib. This software is based in part on the work of the Independent JPEG Group | `app/bb10/libjpeg-turbo` |
 | libwebp | BSD-3 | https://chromium.googlesource.com/webm/libwebp |
 | libxaac: AAC, xHE-AAC | Apache-2.0 | `core/third_party/libxaac` |
+| libopus 1.5.2, its decoder: Opus | BSD-3 | `core/third_party/opus`, from https://downloads.xiph.org/releases/opus/opus-1.5.2.tar.gz |
 | VisualOn's AAC encoder, as Android 8.1 had it: apps' recordings | Apache-2.0 | `core/third_party/vo-aacenc` |
 | stb_vorbis 1.22 | public domain or MIT | `core/third_party/stb_vorbis` |
 | zlib 1.3.2 | zlib | `core/third_party/zlib` |

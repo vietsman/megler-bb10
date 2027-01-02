@@ -82,7 +82,7 @@ def run(name, change):
         t = change(open(p, encoding="utf-8").read())
         t = re.sub(r"\b(?:%s)\.(\w+)" % NAMES, r'"\1"', t)
         t = re.sub(r"(?m)^\s*(?:ActionBar\.placement|textStyle\.fontFamily):.*$", "", t)
-        t = t.replace("property variant", "property var")
+        t = t.replace("property variant", "property var").replace("Menu.definition:", "property var menuDefinition:")
         open(os.path.join(out, "pages", os.path.basename(p)), "w", encoding="utf-8", newline="\n").write(t)
     for p in glob.glob(os.path.join(PAGES, "*.js")): shutil.copy(p, os.path.join(out, "pages"))
     env = dict(os.environ, QT_LOGGING_TO_CONSOLE="1", QML2_IMPORT_PATH=out, QT_QPA_PLATFORM="offscreen", PATH=os.path.dirname(QML) + os.pathsep + os.environ["PATH"])

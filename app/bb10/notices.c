@@ -162,6 +162,11 @@ static void show_now(const notice *n)
     static unsigned serial;
     int i, r;
     take_away(n->key);
+    /* (A conversation's: in the app's own place in the Hub, where there is one. MEGLER_NOTIFICATION_ROUND is Android's MessagingStyle, whose picture is somebody's portrait.) */
+    if (!alert && !n->apk && (n->how & MEGLER_NOTIFICATION_ROUND) && player_hub_show(n->key, n->title, n->text, n->how)) {
+        player_log("notifications: a chat, given to the app's place in the Hub");
+        return;
+    }
     if (notification_message_create(&m) != BPS_SUCCESS) return;
     snprintf(id, sizeof(id), "n%u", ++serial);
     notification_message_set_request_id(m, id);
@@ -225,8 +230,10 @@ void player_notices_apply(void)
     for (; n; n = next) {
         next = n->next;
         if (g_service > 0) {
-            if (n->hide) take_away(n->key);
-            else show_now(n);
+            if (n->hide) {
+                take_away(n->key);
+                player_hub_read(n->key);
+            } else show_now(n);
         }
         free(n->title);
         free(n->text);
@@ -279,6 +286,13 @@ bool player_notices_event(bps_event_t *ev)
         break;
     }
     return true;
+}
+
+/* One of the app's chats was pressed in the Hub: from any thread. */
+void player_notice_pressed(const char *key)
+{
+    player_log("notifications: a chat was pressed in the Hub");
+    answer(key, MEGLER_NOTIFICATION_PRESSED);
 }
 
 /* An invocation of this app's that an item of the Hub made (show_now's data): taken; others left as they are. */

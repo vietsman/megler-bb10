@@ -3363,10 +3363,12 @@ bool mg_cpu_arm_divide(void)
     const u32 part = (u32)c->cpu >> 4 & 0xFFFu;
     return (c->flags & ARM_CPU_FLAG_IDIV) || (u32)c->cpu >> 24 != 0x41 || !(part == 0xC05 || part == 0xC08 || part == 0xC09);
 }
+u32 mg_cpu_arm_id(void) { return (u32)SYSPAGE_ENTRY(cpuinfo)->cpu; }
 #elif defined(__arm__)
 #include <sys/auxv.h>
 /* HWCAP_IDIVT, which qemu-arm sets as the processor it plays has it: not for -cpu cortex-a9, a Surface RT's. */
 bool mg_cpu_arm_divide(void) { return (getauxval(AT_HWCAP) & (1ul << 18)) != 0; }
+u32 mg_cpu_arm_id(void) { return 0; }
 #endif
 
 void mg_lock_init(mg_lock *l) { pthread_mutex_init(&l->m, NULL); }
@@ -4133,6 +4135,11 @@ static void VFP_BODY(on_signal)(int sig, siginfo_t *si, void *ctx)
 {
     mg_fault f;
 #if defined(__QNXNTO__) && defined(__arm__)
+    /*
+     * QNX has SIGFPE for an instruction of NEON's that the processor has not, where Linux has SIGILL; and nothing else of an app's comes as one, for ARM traps no division and no arithmetic here.
+     * Kodi's OpenSSL tries ARMv8's PMULL as it is loaded, under a SIGILL handler of its own (bionic/mg_libc_misc.c, mg_signal_illegal), and the app was gone at that, without a word in its log.
+     */
+    if (sig == SIGFPE) sig = SIGILL;
     if (sig == SIGILL && divided((mg_addr *)&((ucontext_t *)ctx)->uc_mcontext.cpu.gpr[0], (u32 *)&((ucontext_t *)ctx)->uc_mcontext.cpu.spsr)) return;
 #elif defined(__arm__)
     if (sig == SIGILL && divided((mg_addr *)&((ucontext_t *)ctx)->uc_mcontext.arm_r0, (u32 *)&((ucontext_t *)ctx)->uc_mcontext.arm_cpsr)) return;
@@ -4294,6 +4301,9 @@ void mg_fault_set_handler(mg_fault_handler h)
     sigemptyset(&sa.sa_mask);
     fault_stack_take();
     sigaction(SIGILL, &sa, NULL);
+#if defined(__QNXNTO__) && defined(__arm__)
+    sigaction(SIGFPE, &sa, NULL);
+#endif
     sigaction(SIGSEGV, &sa, NULL);
     sigaction(SIGBUS, &sa, NULL);
     /* And a trap, which Android code ends with on purpose: reported where it was, as on the phone, before the process goes. */
@@ -9586,8 +9596,12 @@ static pid_t fork_host(bool *locks)
     t1 = mg_time_monotonic_ns();
     *locks = host_locks_take();
     t2 = mg_time_monotonic_ns();
-    /* (A descriptor another thread closes as QNX gives the child its own: EBADF, and no copy. Again, a moment later.) */
-    for (tries = 0; (pid = fork()) < 0 && (errno == EBADF || errno == EINTR) && tries < 20; tries++) mg_sleep_ns(1000000ull);
+    /*
+     * (A descriptor another thread closes as QNX gives the child its own: EBADF, and no copy. Again, a moment later. But not for long: each try is as much work as a copy, a third of a second
+     * of an app like TikTok Lite, and every other thread stands -- the one that is in the midst of closing among them. Twenty of them in a row were seven seconds without a picture or a sound,
+     * and no copy at the end. Then the caller has it: mg_host_fork's -2.)
+     */
+    for (tries = 0; (pid = fork()) < 0 && (errno == EBADF || errno == EINTR) && tries < 20 && mg_time_monotonic_ns() - t2 < 300000000ull; tries++) mg_sleep_ns(1000000ull);
     err = errno;
     if (pid == 0) {
         g_is_copy = true;
@@ -9652,7 +9666,11 @@ int mg_host_fork(mg_hproc *child, u32 *host_id, char *why, size_t size)
     bool locks = false;
     pid_t parent = getpid(), pid = fork_host(&locks);
     if (pid < 0) {
-        snprintf(why, size, "fork: %s", strerror(errno));
+        const int e = errno;
+        snprintf(why, size, "fork: %s", strerror(e));
+#if defined(__QNXNTO__)
+        if (e == EBADF || e == EINTR) return -2;
+#endif
         return -1;
     }
 #if defined(__QNXNTO__)

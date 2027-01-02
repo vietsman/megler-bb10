@@ -564,14 +564,30 @@ static void reconfigure(omx_decoder *d)
     out_give_all(d);
 }
 
-static void *worker_main(void *arg)
+/*
+ * A thread of the decoder's goes on as the app's UI thread does, for the pictures wait for nothing else. Made as whoever opened the decoder, it was one of two hundred that take what is left:
+ * TikTok Lite's first decoder, asked for in the midst of the app's start, was up after 5 to 11 s in place of 0.3, and the app had given it up by then, for good: its videos were its own
+ * program's from then on, 8 frames a second. The threads the phone's component makes for itself are made as the one that opens it.
+ */
+static void as_the_display(void)
 {
-    omx_decoder *d = (omx_decoder *)arg;
     struct sched_param sp;
-    /* (As the app's UI thread, for the pictures wait for nothing else. Made as whoever opened the decoder, it was one of two hundred that take what is left.) */
     memset(&sp, 0, sizeof(sp));
     sp.sched_priority = 13;
     pthread_setschedparam(pthread_self(), SCHED_RR, &sp);
+}
+
+static long now_ms(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (long)(t.tv_sec % 1000000) * 1000 + t.tv_nsec / 1000000;
+}
+
+static void *worker_main(void *arg)
+{
+    omx_decoder *d = (omx_decoder *)arg;
+    as_the_display();
     pthread_mutex_lock(&d->lock);
     while (!d->quit && !g_ending) {
         if (d->port_changed && !d->reconfiguring) {
@@ -618,6 +634,7 @@ static omx_decoder *open_decoder(const megler_codec_format *fmt)
 {
     OMX_CALLBACKTYPE cb = { on_event, on_empty, on_fill };
     OMX_PARAM_PORTDEFINITIONTYPE in, out;
+    const long from = now_ms();
     omx_decoder *d;
     int i;
     d = (omx_decoder *)calloc(1, sizeof(*d));
@@ -684,8 +701,8 @@ static omx_decoder *open_decoder(const megler_codec_format *fmt)
     d->worker_up = pthread_create(&d->worker, NULL, worker_main, d) == 0;
     pthread_setname_np(d->worker, "omx decoder");
     out_give_all(d);
-    player_log("omx: the phone's H.264 decoder up, %ux%u asked, %d input buffers of %u bytes", (unsigned)in.format.video.nFrameWidth,
-               (unsigned)in.format.video.nFrameHeight, d->nin, (unsigned)in.nBufferSize);
+    player_log("omx: the phone's H.264 decoder up, %ux%u asked, %d input buffers of %u bytes, in %ld ms", (unsigned)in.format.video.nFrameWidth,
+               (unsigned)in.format.video.nFrameHeight, d->nin, (unsigned)in.nBufferSize, now_ms() - from);
     if (fmt->config && fmt->config_size) player_omx_push(d, fmt->config, fmt->config_size, 0, true);
     return d;
 }
@@ -1007,9 +1024,12 @@ static void *ask_main(void *arg)
 {
     asked *a = (asked *)arg;
     const long from = now_s();
-    omx_decoder *d = open_decoder(&a->fmt);
-    const long took = now_s() - from;
+    omx_decoder *d;
+    long took;
     bool left;
+    as_the_display();
+    d = open_decoder(&a->fmt);
+    took = now_s() - from;
     if (d) d->up = true;
     took_long(took, "open");
     pthread_mutex_lock(&g_ask.lock);
@@ -1235,6 +1255,7 @@ static void *leave_main(void *arg)
     const long from = now_s();
     long took;
     bool left;
+    as_the_display();
     close_decoder(a->d);
     took = now_s() - from;
     if (took > 1) player_log("omx: the decoder took %ld s to be closed", took);

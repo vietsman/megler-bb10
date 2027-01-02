@@ -17,6 +17,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <pthread.h>
+#include <stdint.h>
 #include <string.h>
 
 #define EGL_DEVICE_EXT 0x322C
@@ -31,6 +32,37 @@ static EGLSurface (*real_from_client)(EGLDisplay, EGLenum, EGLClientBuffer, EGLC
 static EGLSurface (*real_window_surface)(EGLDisplay, EGLConfig, EGLNativeWindowType, const EGLint *);
 static EGLBoolean (*real_config_attrib)(EGLDisplay, EGLConfig, EGLint, EGLint *);
 
+/*
+ * OpenGL ES called by a thread that has no context current. Android's library does nothing then and gives 0. BlackBerry 10's calls through the table of a context of its own (libEGL.so.1's
+ * _egl_default_context, the table 24 bytes into it), every one of whose 188 entries is the same function, eglFaultHandler: it looks who called, and goes on to what the display has under that name.
+ * Where the display has no OpenGL ES yet, for no context was ever made, that is nothing, and the look or the call ends the app: Telegram did so in its first seconds, 13.4 on a Passport at the call
+ * (host/mg_gl_lost.h goes on behind that one), 13.0 on a Leap in the look. So the entries are a function that does nothing (probe/nocontext.c). One whose thread has a context never comes by there.
+ */
+static int with_no_context(void)
+{
+    static int said;
+    if (!__sync_lock_test_and_set(&said, 1)) player_log("egl: OpenGL ES called by a thread with no context current: nothing is done, as on Android (said once)");
+    return 0;
+}
+
+static void no_context_begin(void)
+{
+    enum { AT = 24, LEAST = 100, MOST = 4096 };
+    uint8_t *context = g_egl ? (uint8_t *)dlsym(g_egl, "_egl_default_context") : NULL;
+    uint32_t *table = NULL, was = 0;
+    Dl_info in;
+    int n = 0, i;
+    memset(&in, 0, sizeof(in));
+    if (context) table = *(uint32_t **)(context + AT);
+    if (table && (was = table[0]) != 0) while (n < MOST && table[n] == was) n++;
+    /* (Of another make than the one that is known, it is left alone.) */
+    if (n < LEAST || !dladdr((void *)(uintptr_t)was, &in) || !in.dli_fname || !strstr(in.dli_fname, "libEGL")) {
+        player_log("egl: what OpenGL ES does with no context current is not known here (%d entries): left as it is", n);
+        return;
+    }
+    for (i = 0; i < n; i++) table[i] = (uint32_t)(uintptr_t)with_no_context;
+}
+
 static void libraries_open(void)
 {
     g_egl = dlopen("libEGL.so.1", RTLD_NOW | RTLD_GLOBAL);
@@ -38,6 +70,7 @@ static void libraries_open(void)
     g_gles = dlopen("libGLESv2.so.1", RTLD_NOW | RTLD_GLOBAL);
     if (!g_gles) g_gles = dlopen("libGLESv2.so", RTLD_NOW | RTLD_GLOBAL);
     if (!g_egl || !g_gles) player_log("egl: libEGL %s, libGLESv2 %s (%s)", g_egl ? "loaded" : "NOT loaded", g_gles ? "loaded" : "NOT loaded", dlerror());
+    no_context_begin();
 }
 
 static void *native(const char *name)

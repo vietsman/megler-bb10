@@ -45,7 +45,7 @@ static void *cap_phone_thread(void *unused)
     }
     if (i <= 4) {
         char script[700];
-        snprintf(script, sizeof(script), "D=%s; S=%s; mkdir -p $D; for n in shift shift_locked alt alt_locked; do cat $S/$n.png > $D/$n.png && chmod 644 $D/$n.png; done", dir, from);
+        snprintf(script, sizeof(script), "D=%s; S=%s; mkdir -p $D; for n in shift shift_locked alt alt_locked; do [ -s $S/$n.png ] || continue; rm -f $D/$n.png; cat $S/$n.png > $D/$n.png && chmod 644 $D/$n.png; done", dir, from);
         player_root(script);
     }
     for (i = 1; i <= 4; i++) {
@@ -78,7 +78,8 @@ static void phone_start(void)
 void player_capsule_state(int state)
 {
     static int said;
-    phone_start();
+    /* (Not before there is something to show: a phone without keys never has it.) */
+    if (state != PLAYER_CAPSULE_NONE) phone_start();
     if (__sync_lock_test_and_set(&g_state, state) == state) return;
     if (!said && state != PLAYER_CAPSULE_NONE) {
         said = 1;

@@ -26,3 +26,4 @@ DockLayout 1.3 DockLayout.qml
 StackLayoutProperties 1.3 StackLayoutProperties.qml
 TapHandler 1.3 TapHandler.qml
 ActionItem 1.3 ActionItem.qml
+MenuDefinition 1.3 MenuDefinition.qml

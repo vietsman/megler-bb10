@@ -1,16 +1,19 @@
 /*
  * Megler on BlackBerry 10: the phone's Wi-Fi for an app's WifiManager (megler_wifi_host), by BB10's Wi-Fi service
  * (wifi/wifi_service.h, the access_wifi_public permission every BAR Megler makes asks for): whether the radio is on, the
- * network the phone is connected to, what the last scan heard (and with it Google's network location, which finds the
- * phone from the access points), the networks the user saved, and the radio turned on or off. Joining a network is the
- * phone's Settings' own here: BB10 lets an app add only a hotspot aggregator's profiles.
+ * network the phone is connected to, what a scan hears (and with it Google's network location, which finds the phone from
+ * the access points), the networks the user saved, and the radio turned on or off. Joining a network is the phone's
+ * Settings' own here: BB10 lets an app add only a hotspot aggregator's profiles.
  */
 #include "player.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 #include <wifi/wifi_service.h>
 
 static int channel_mhz(int ch)
@@ -92,9 +95,167 @@ static int heard(megler_wifi_network *out, int max, unsigned long long want)
 }
 
 /*
- * BB10 lets an app read the Wi-Fi service's last scan, never ask for one: a scan made for the connection may hold the one
- * access point it looked for (on the Leap, 2026-12-17: one network of several). So what the scans heard is kept two
- * minutes, each access point as it was heard last, as Android's scan results are what recent scans heard.
+ * A scan asked for. The library's calls (wifi_service.h) only read what the last scan heard, and one that the phone makes for
+ * its connection looks for its own network: it may hold one access point of several, or none. The service takes a scan from
+ * the same door the library turns the radio on by, and which stands open to an app with access_wifi_public
+ * (/pps/services/wifi/restricted/control): the command wifi_set_app_scan, of four channels at the most, and
+ * wifi_get_scan_results for what was heard, with the time of it. A phone whose service takes no scan (it answers with an
+ * error, or not at all) is asked no more, and what its own scans hear is read as before.
+ */
+#ifndef WIFI_DOOR
+#define WIFI_DOOR "/pps/services/wifi/restricted/control"
+#endif
+#define ANSWER_MAX (64 * 1024)
+
+/*
+ * A command and its answer ("res::<command>", "id::<ours>", "err::<errno>" or "dat:json:<...>"): the answer's data at the start
+ * of `out`; -1 with why in `out` when it is an error's, or none came in two seconds.
+ */
+static int door(const char *command, const char *data, char *out, size_t cap)
+{
+    char ask[400], mark[80];
+    int fd, i, n;
+    static unsigned count;
+    out[0] = 0;
+    fd = open(WIFI_DOOR, O_RDWR);
+    if (fd < 0) {
+        snprintf(out, cap, "%s", strerror(errno));
+        return -1;
+    }
+    snprintf(mark, sizeof(mark), "megler-%d-%u", (int)getpid(), ++count);
+    n = snprintf(ask, sizeof(ask), "msg::%s\nid::%s\n%s%s%s", command, mark, data ? "dat:json:" : "", data ? data : "", data ? "\n" : "");
+    if (write(fd, ask, (size_t)n) != n) {
+        snprintf(out, cap, "%s", strerror(errno));
+        close(fd);
+        return -1;
+    }
+    for (i = 0; i < 40; i++) {
+        const ssize_t got = read(fd, out, cap - 1);
+        char *at;
+        out[got > 0 ? got : 0] = 0;
+        if (got > 0 && strstr(out, "res::") && strstr(out, mark)) {
+            close(fd);
+            at = strstr(out, "\nerr::");
+            if (at && atoi(at + 6)) {
+                at[1 + strcspn(at + 1, "\n")] = 0;
+                memmove(out, at + 1, strlen(at + 1) + 1);
+                return -1;
+            }
+            at = strstr(out, "\ndat:json:");
+            if (at) memmove(out, at + 10, strlen(at + 10) + 1);
+            else out[0] = 0;
+            return 0;
+        }
+        usleep(50000);
+    }
+    close(fd);
+    snprintf(out, cap, "no answer");
+    return -1;
+}
+
+/* The value of a JSON object's member as text, a string's or a number's: from `at` to `end`, the object's; false where there is none. */
+static bool member(const char *at, const char *end, const char *name, char *out, size_t cap)
+{
+    const size_t len = strlen(name);
+    size_t n = 0;
+    int deep = 0;
+    bool in = false;
+    out[0] = 0;
+    for (; at < end; at++) {
+        if (in) {
+            if (*at == '\\') at++;
+            else if (*at == '"') in = false;
+            continue;
+        }
+        if (*at == '{' || *at == '[') deep++;
+        else if (*at == '}' || *at == ']') deep--;
+        else if (*at == '"') {
+            if (deep == 1 && (size_t)(end - at) > len + 3 && !strncmp(at + 1, name, len) && at[len + 1] == '"' && at[len + 2] == ':') {
+                at += len + 3;
+                if (*at == '"') {
+                    for (at++; at < end && *at != '"'; at++) {
+                        char c = *at;
+                        if (c == '\\' && at + 1 < end) {
+                            c = *++at;
+                            if (c == 'n') c = '\n';
+                            else if (c == 't') c = '\t';
+                            else if (c == 'u' && at + 4 < end) {        /* (a control's octet, as the service writes one) */
+                                char hex[5] = { at[1], at[2], at[3], at[4], 0 };
+                                c = (char)strtol(hex, NULL, 16);
+                                at += 4;
+                            }
+                        }
+                        if (n + 1 < cap) out[n++] = c;
+                    }
+                } else if (*at == '[') {                                /* (a list of words: as they stand) */
+                    for (; at < end && n + 1 < cap; at++) {
+                        out[n++] = *at;
+                        if (*at == ']') break;
+                    }
+                } else {
+                    for (; at < end && *at != ',' && *at != '}' && n + 1 < cap; at++) out[n++] = *at;
+                }
+                out[n] = 0;
+                return true;
+            }
+            in = true;
+        }
+    }
+    return false;
+}
+
+/* The networks of an answer: {"scan_results_timestamp":"...","scan_results":[{"bssid":"..","frequency":"2437","signal_level":"-55","flags":["WPA2-PSK-CCMP","ESS"],"ssid":".."},..]} */
+static int networks_in(const char *json, megler_wifi_network *out, int max)
+{
+    const char *at = strstr(json, "\"scan_results\":[");
+    int got = 0;
+    if (!at) return 0;
+    at += 16;
+    while (got < max && (at = strchr(at, '{'))) {
+        const char *end = at;
+        char v[256], ssid[40];
+        unsigned b[6];
+        int i, deep = 0;
+        bool in = false;
+        megler_wifi_network *w = &out[got];
+        for (; *end; end++) {
+            if (in) {
+                if (*end == '\\' && end[1]) end++;
+                else if (*end == '"') in = false;
+            } else if (*end == '"') in = true;
+            else if (*end == '{') deep++;
+            else if (*end == '}' && --deep == 0) break;
+        }
+        if (!*end) break;
+        end++;
+        if (member(at, end, "bssid", v, sizeof(v)) && sscanf(v, "%x:%x:%x:%x:%x:%x", &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) == 6) {
+            memset(w, 0, sizeof(*w));
+            for (i = 0; i < 6; i++) w->bssid = w->bssid << 8 | (b[i] & 255);
+            if (member(at, end, "ssid", ssid, sizeof(ssid))) {
+                w->ssid_size = (int)strnlen(ssid, 32);
+                memcpy(w->ssid, ssid, (size_t)w->ssid_size);
+            }
+            if (member(at, end, "frequency", v, sizeof(v))) w->frequency_mhz = atoi(v);
+            if (member(at, end, "signal_level", v, sizeof(v))) w->rssi_dbm = atoi(v);
+            member(at, end, "flags", v, sizeof(v));
+            if (strstr(v, "WPA2-EAP")) w->security = MEGLER_WIFI_SECURITY(MEGLER_WIFI_AUTH_RSNA, MEGLER_WIFI_CIPHER_CCMP);
+            else if (strstr(v, "WPA-EAP")) w->security = MEGLER_WIFI_SECURITY(MEGLER_WIFI_AUTH_WPA, MEGLER_WIFI_CIPHER_TKIP);
+            else if (strstr(v, "WPA2-PSK")) w->security = MEGLER_WIFI_SECURITY(MEGLER_WIFI_AUTH_RSNA_PSK, MEGLER_WIFI_CIPHER_CCMP);
+            else if (strstr(v, "WPA-PSK")) w->security = MEGLER_WIFI_SECURITY(MEGLER_WIFI_AUTH_WPA_PSK, MEGLER_WIFI_CIPHER_TKIP);
+            else if (strstr(v, "WEP")) w->security = MEGLER_WIFI_SECURITY(MEGLER_WIFI_AUTH_SHARED_KEY, MEGLER_WIFI_CIPHER_WEP);
+            else w->security = MEGLER_WIFI_SECURITY(MEGLER_WIFI_AUTH_OPEN, MEGLER_WIFI_CIPHER_NONE);
+            w->phy = w->frequency_mhz >= 5000 ? MEGLER_WIFI_PHY_OFDM : MEGLER_WIFI_PHY_ERP;
+            w->adhoc = !strstr(v, "ESS") && strstr(v, "P2P") ? 1 : 0;
+            got++;
+        }
+        at = end;
+    }
+    return got;
+}
+
+/*
+ * What was heard is kept two minutes, each access point as it was heard last, as Android's scan results are what recent
+ * scans heard: a scan of ours is of four channels, and the phone's own may hold one network.
  */
 #define KEPT_MAX 64
 #define KEPT_NS (120LL * 1000000000LL)
@@ -102,19 +263,12 @@ static megler_wifi_network g_kept[KEPT_MAX];
 static long long g_kept_at[KEPT_MAX];
 static int g_kept_n;
 
-static int MEGLER_CB w_scan(void *user, megler_wifi_network *out, int max, long long *time_ns)
+static void keep(const megler_wifi_network *heard, int n, long long t)
 {
-    megler_wifi_network now_heard[KEPT_MAX];
-    int n, i, j, got = 0;
-    struct timespec now;
-    long long t;
-    if (w_state(user, false) != MEGLER_WIFI_ON) return -1;
-    n = heard(now_heard, KEPT_MAX, 0);
-    clock_gettime(CLOCK_REALTIME, &now);
-    t = (long long)now.tv_sec * 1000000000LL + now.tv_nsec;
+    int i, j;
     for (i = 0; i < n; i++) {
         for (j = 0; j < g_kept_n; j++)
-            if (g_kept[j].bssid == now_heard[i].bssid) break;
+            if (g_kept[j].bssid == heard[i].bssid) break;
         if (j == g_kept_n) {
             if (g_kept_n < KEPT_MAX) g_kept_n++;
             else {
@@ -124,16 +278,74 @@ static int MEGLER_CB w_scan(void *user, megler_wifi_network *out, int max, long 
                 j = oldest;
             }
         }
-        g_kept[j] = now_heard[i];
+        g_kept[j] = heard[i];
         g_kept_at[j] = t;
     }
+}
+
+static long long time_ns_now(void)
+{
+    struct timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    return (long long)now.tv_sec * 1000000000LL + now.tv_nsec;
+}
+
+/*
+ * A scan of the next channels, waited for and kept: false where the service takes none. The channels most networks are on
+ * come with every scan the app asks for, the others by turns (an access point is heard on the channels beside its own too).
+ */
+static int g_scans_taken = 1;                   /* 0: this phone's service takes none */
+
+static bool scan_channels(const char *channels, char *answer, megler_wifi_network *nets)
+{
+    char data[100], before[40], after[40];
+    int i;
+    before[0] = 0;
+    if (door("wifi_get_scan_results", NULL, answer, ANSWER_MAX) == 0) member(answer, answer + strlen(answer), "scan_results_timestamp", before, sizeof(before));
+    snprintf(data, sizeof(data), "{\"type\":\"active\",\"channels\":[%s]}", channels);
+    if (door("wifi_set_app_scan", data, answer, ANSWER_MAX) != 0) {
+        player_log("wifi: the service takes no scan of the channels %s: %.120s", channels, answer);
+        return false;
+    }
+    for (i = 0; i < 12; i++) {
+        usleep(200000);
+        if (door("wifi_get_scan_results", NULL, answer, ANSWER_MAX) != 0) return true;
+        after[0] = 0;
+        member(answer, answer + strlen(answer), "scan_results_timestamp", after, sizeof(after));
+        if (after[0] && strcmp(before, after)) break;
+    }
+    keep(nets, networks_in(answer, nets, KEPT_MAX), time_ns_now());
+    return true;
+}
+
+static int MEGLER_CB w_scan(void *user, megler_wifi_network *out, int max, long long *time_ns)
+{
+    static const char *const by_turns[] = { "36,40,44,48", "3,8,9,4", "149,153,157,161", "2,5,7,10" };
+    static int turn;
+    megler_wifi_network now_heard[KEPT_MAX];
+    int n, j, got = 0;
+    long long t;
+    if (w_state(user, false) != MEGLER_WIFI_ON) return -1;
+    if (g_scans_taken > 0) {
+        char *answer = (char *)malloc(ANSWER_MAX);
+        if (answer) {
+            if (scan_channels("1,6,11", answer, now_heard)) {
+                g_scans_taken = 2;
+                scan_channels(by_turns[turn++ % 4], answer, now_heard);     /* (a country may not have them: then it is the first alone) */
+            } else if (g_scans_taken < 2) g_scans_taken = 0;                /* (one that took a scan before is only busy now) */
+            free(answer);
+        }
+    }
+    n = heard(now_heard, KEPT_MAX, 0);
+    t = time_ns_now();
+    keep(now_heard, n, t);
     for (j = 0; j < g_kept_n && got < max; j++)
         if (t - g_kept_at[j] <= KEPT_NS) out[got++] = g_kept[j];
     if (time_ns) *time_ns = t;
     return n < 0 && !got ? -1 : got;
 }
 
-static bool MEGLER_CB w_connection(void *user, megler_wifi_network *out)
+static bool MEGLER_CB w_connection(void *user, megler_wifi_network *out, bool located)
 {
     wifi_station_connection_state_t st;
     char ssid[WIFI_MAX_SSID_BUFFER_LEN];
@@ -141,6 +353,7 @@ static bool MEGLER_CB w_connection(void *user, megler_wifi_network *out)
     int ch = 0;
     megler_wifi_network seen;
     (void)user;
+    (void)located;                      /* (nothing here asks the user for the location) */
     if (wifi_station_connection_get_state(&st) != WIFI_SUCCESS || st != WIFI_STATION_CONNECTED) return false;
     memset(out, 0, sizeof(*out));
     memset(ssid, 0, sizeof(ssid));

@@ -496,6 +496,7 @@ void Library::putInPlace()
 {
     QVariantMap a;
     const bool same = !m_form.isEmpty() && m_form == libraryForm();
+    tellVersion();
     a["version"] = version();
     a["suffix"] = "BB10";
     a["time"] = QDateTime::currentDateTimeUtc().toString("hh:mm");

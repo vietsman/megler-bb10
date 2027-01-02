@@ -96,7 +96,7 @@ public class SurfaceTexture {
                 mBackCanvas = null;
                 mBack = null;
             }
-            mLocked = false; mTimestamp = meglerStamp(); mMeglerWhen = mTimestamp; mPictureNewest = false; mMeglerTurn = 0;
+            mLocked = false; mTimestamp = meglerStamp(); mMeglerWhen = mTimestamp; mPictureNewest = false; mCameraNewest = false; mMeglerTurn = 0;
             mLock.notifyAll();
         }
         android.view.View v = meglerView;
@@ -204,6 +204,7 @@ public class SurfaceTexture {
         synchronized (mLock) {
             if (mReleased) return true;
             mPictureNewest = true;
+            mCameraNewest = false;
             mTimestamp = meglerStamp();
             mMeglerWhen = when;
             mMeglerTurn = turn;
@@ -218,15 +219,73 @@ public class SurfaceTexture {
         if (l != null && h2 != null) h2.post(() -> l.onFrameAvailable(this));
         return true;
     }
+    /*
+     * A camera's pictures where the shell has memory for them that OpenGL ES samples (mg_java_ndk.c, st_cam): written there as the camera has them, and the app's texture is made one of the
+     * newest. Once a first frame has come as a bitmap and been drawn by the app. mCameraNewest (under mLock): the newest frame is there, not in mFront. mCamera under mCameraLock, which is taken first.
+     */
+    private final Object mCameraLock = new Object();
+    private static final class CameraPictures {
+        long state;
+        void gone() { meglerCameraGone(state); state = 0; }
+        @Override protected void finalize() throws Throwable { try { gone(); } finally { super.finalize(); } }
+    }
+    private final CameraPictures mCamera = new CameraPictures();
+    private boolean mCameraNewest, mCameraOff;
+    private static native long meglerCameraPicture(long state, long camera, boolean view, boolean mirror);
+    private static native boolean meglerCameraLatch(long state, int tex, long gl);
+    private static native void meglerCameraGone(long state);
+    /** The picture `camera` holds (megler.CameraNative; `view`: the one it holds for a view), to be turned by `turn`; false where it is to come as a bitmap (meglerPostBitmap). */
+    public boolean meglerCameraFrame(long camera, boolean view, boolean mirror, long when, int turn) {
+        synchronized (mCameraLock) {
+            synchronized (mLock) { if (mReleased || mLocked || mCameraOff || meglerView != null || mTex == 0 || mMeglerGl == 0) return false; }
+            long s = meglerCameraPicture(mCamera.state, camera, view, mirror);
+            if (s == 0) {
+                mCameraOff = true;
+                return false;
+            }
+            mCamera.state = s;
+        }
+        synchronized (mLock) {
+            if (mReleased) return true;
+            mCameraNewest = true;
+            mPictureNewest = false;
+            mTimestamp = meglerStamp();
+            mMeglerWhen = when;
+            mMeglerTurn = turn;
+            if (!mLocked) {
+                releaseCanvases();
+                mFront = mBack = mThird = null;
+            }
+        }
+        OnFrameAvailableListener l = mListener;
+        android.os.Handler h2 = mHandler;
+        if (l != null && h2 != null) h2.post(() -> l.onFrameAvailable(this));
+        return true;
+    }
+    private void meglerCameraOver() {
+        synchronized (mCameraLock) {
+            mCamera.gone();
+            mCameraOff = true;
+        }
+    }
     public void updateTexImage() {
         if (mReleased) throw new IllegalStateException("updateTexImage on a released SurfaceTexture");
         Bitmap f;
         long t, when;
         megler.media.ReaderTexture r;
         int turn;
-        synchronized (mLock) { f = mFront; t = mTimestamp; when = mMeglerWhen; r = mPictureNewest ? mPictures : null; turn = mMeglerTurn; }
+        boolean camera;
+        synchronized (mLock) { camera = mCameraNewest; f = mFront; t = mTimestamp; when = mMeglerWhen; r = mPictureNewest ? mPictures : null; turn = mMeglerTurn; }
         if (mTex == 0 || t == mLatched) return;
-        if (r != null || f != null) mLatchedTurn = turn;
+        if (r != null || f != null || camera) mLatchedTurn = turn;
+        if (camera) {
+            synchronized (mCameraLock) {
+                mLatched = t;
+                mLatchedWhen = when;
+                if (!meglerCameraLatch(mCamera.state, mTex, mMeglerGl)) mCameraOff = true;
+            }
+            return;
+        }
         if (r != null) {
             boolean there;
             // (With the reader held: release, on another thread, waits before it lets go of the picture shown.)
@@ -290,8 +349,9 @@ public class SurfaceTexture {
     public void release() {
         // (No context may be current: the layer's memory for the texture goes, its OpenGL objects stay with their context.)
         if (mMeglerGl != 0) { meglerTexGone(mMeglerGl, false); mMeglerGl = 0; }
+        meglerCameraOver();
         megler.media.ReaderTexture pictures;
-        synchronized (mLock) { pictures = mPictures; mPictures = null; mPictureNewest = false; }
+        synchronized (mLock) { mCameraNewest = false; pictures = mPictures; mPictures = null; mPictureNewest = false; }
         if (pictures != null) pictures.close();
         synchronized (mLock) {
             if (mReleased) return;

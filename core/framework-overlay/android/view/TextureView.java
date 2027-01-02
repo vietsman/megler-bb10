@@ -36,6 +36,7 @@ public class TextureView extends View {
     private final Matrix mMatrix = new Matrix();
     private Paint mLayerPaint;
     private final Paint mPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
+    private static final Paint BLACK = new Paint();
     /*
      * The stamp of the frame in memory the view last drew (SurfaceTexture.meglerFront's), 0 for none: the listener hears of each
      * new one the view draws, as Android's TextureView tells it at each draw that took a new frame. It went by the bitmap,
@@ -103,13 +104,21 @@ public class TextureView extends View {
         mTexture = t; t.meglerView = this;
         if (getWidth() > 0 && getHeight() > 0) t.setDefaultBufferSize(getWidth(), getHeight());
         mAvailable = isAttachedToWindow() && getWidth() > 0;
-        invalidate();
+        super.invalidate();
     }
     public SurfaceTextureListener getSurfaceTextureListener() { return mListener; }
     public void setSurfaceTextureListener(SurfaceTextureListener l) { mListener = l; }
     public boolean isAvailable() { return mTexture != null && mAvailable; }
     public boolean isOpaque() { return mOpaque; }
-    public void setOpaque(boolean o) { mOpaque = o; invalidate(); }
+    /*
+     * (As Android's: drawn again where it changes and there is something drawn already. An app's own invalidate() is called for that alone, and never for a texture or a transform, which have the
+     * view's parent drawn again there. Telegram's camera of a video message sets it in the constructor of the view that its invalidate() looks at, and ended there.)
+     */
+    public void setOpaque(boolean o) {
+        if (o == mOpaque) return;
+        mOpaque = o;
+        if (mTexture != null && mAvailable) invalidate();
+    }
     public void setTransform(Matrix m) {
         // (A transform the app sets, said where it changes: a player that fits or crops its video by it shows there what it
         // asked for. At most 20 a view: an app that animates its video's transform sets one each frame.)
@@ -117,7 +126,7 @@ public class TextureView extends View {
             if (mTransformsSaid++ < 20) meglerSay("its transform set by the app: " + (m == null || m.isIdentity() ? "none" : m.toShortString()));
         }
         if (m == null) mMatrix.reset(); else mMatrix.set(m);
-        invalidate();
+        super.invalidate();
     }
     private int mTransformsSaid, mDrawsSaid;
     private int mSaidFrameW, mSaidFrameH, mSaidViewW, mSaidViewH;
@@ -140,7 +149,7 @@ public class TextureView extends View {
                 transformed ? "" : ": it is stretched to the view") : ""));
     }
     public Matrix getTransform(Matrix m) { if (m == null) m = new Matrix(); m.set(mMatrix); return m; }
-    public void setLayerPaint(Paint p) { mLayerPaint = p; invalidate(); }
+    public void setLayerPaint(Paint p) { if (p != mLayerPaint) { mLayerPaint = p; invalidate(); } }
     public void setLayerType(int type, Paint p) { mLayerPaint = p; }
     public int getLayerType() { return LAYER_TYPE_HARDWARE; }
     public void buildLayer() {}
@@ -212,6 +221,8 @@ public class TextureView extends View {
             int turn = t.meglerTurn(), w = getWidth(), h = getHeight();
             megler.media.Turn.canvas(c, turn, w, h);
             boolean aside = megler.media.Turn.aside(turn);
+            // (An opaque view shows the producer's colours whatever their alpha: over black, a premultiplied picture is just that.)
+            if (t.meglerGpuDrawn() && isOpaque() && (p == null || p.getAlpha() == 255)) c.drawRect(0, 0, aside ? h : w, aside ? w : h, BLACK);
             c.meglerDrawTexture(t.meglerGpuIdGiven(), 0, 0, aside ? h : w, aside ? w : h, p != null ? p.getAlpha() : 255);
             c.restoreToCount(save);
             return;
