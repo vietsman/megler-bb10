@@ -209,6 +209,8 @@ static void show_now(const notice *n)
     notification_message_destroy(&m);
 }
 
+bool player_notices_allowed(void) { return g_service >= 0; }
+
 void player_notices_apply(void)
 {
     notice *n, *next;

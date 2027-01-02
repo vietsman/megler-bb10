@@ -256,6 +256,7 @@ void player_awake_apply(void);
 /* notices.c: the app's notifications in the BlackBerry Hub, and what the user does with them. */
 megler_notification_host player_notices_host(const char *package);
 void player_notices_apply(void);
+bool player_notices_allowed(void);
 bool player_notices_event(bps_event_t *ev);
 bool player_notices_invoked(bps_event_t *ev);
 /* One of Megler's own: an APK that waits to be installed (installs.c), by a key of its own; and taken away. From any thread. */

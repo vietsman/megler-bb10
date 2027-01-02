@@ -28,6 +28,7 @@
  * <data>/flags/tap holds "x y" lines, each a tap made and the file removed ("swipe ...", "back" and "stacks" lines too).
  */
 #include "player.h"
+#include "pushbridge.h"
 #include "ended.h"
 #include "mg_core.h"
 #include "run/mg_run.h"
@@ -1016,7 +1017,11 @@ void player_wake(void)
 
 /* The app in front of its user says so, for the compiles that give way to it (aot.c). */
 static char g_front_name[256];
-static void in_front(bool now) { player_in_front(g_front_name, now); }
+static void in_front(bool now)
+{
+    player_in_front(g_front_name, now);
+    if (g_front_name[0]) player_push_state(g_front_name, now ? "foreground" : "background");
+}
 
 static void win_shown(void)
 {
@@ -1223,7 +1228,7 @@ int main(int argc, char **argv)
     int density = 0, i, quit = 0;             /* (0: by the screen, density_of) */
     char *report, package[256], label[256], held[32];
     static char code[1100];
-    bool java, compile = false, more = false, in_place = false, second = false, light = false;
+    bool java, compile = false, more = false, in_place = false, second = false, light = false, push_meta_done = false;
 
     if (argc > 1 && !strcmp(argv[1], "--tool")) return player_tool(argc - 1, argv + 1);
     mg_guest_tp_early();   /* the key at the first of the process: a library's patch record holds its slot */
@@ -1413,6 +1418,7 @@ int main(int argc, char **argv)
     snprintf(g_storage_package, sizeof(g_storage_package), "%s", package);
     snprintf(g_storage_apk, sizeof(g_storage_apk), "%s", apk);
     snprintf(g_front_name, sizeof(g_front_name), "%s", package);
+    if (package[0]) player_push_state(package, "start");
     if (!g_background) in_front(true);       /* (from its start on; then as its window is: win_shown) */
     data_lock();
     if (g_storage_asked) {
@@ -1514,6 +1520,14 @@ int main(int argc, char **argv)
         player_nowplaying_apply();
         player_cards_apply();
         player_notices_apply();
+        if (!push_meta_done && package[0]) {
+            char icon[1100], invocation[300];
+            const char *appdir = apps && apps[0] ? apps : "/accounts/1000/shared/misc/megler/apps";
+            snprintf(icon, sizeof(icon), "%s/%s.png", appdir, package);
+            snprintf(invocation, sizeof(invocation), "megler.%s.open", package);
+            player_push_metadata(package, label, icon, invocation, player_notices_allowed());
+            push_meta_done = true;
+        }
         player_volume_apply();
         player_phone_apply();
         if (g_background && since_start() - g_background_at > 10 * 60 * 1000) {
@@ -1623,6 +1637,7 @@ int main(int argc, char **argv)
             }
         }
     }
+    if (g_storage_package[0]) player_push_state(g_storage_package, "exit");
     player_omx_end();
     if (player_omx_stands()) {
         player_log_flush();
