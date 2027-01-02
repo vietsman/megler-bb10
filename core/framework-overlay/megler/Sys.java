@@ -63,6 +63,7 @@ final class Sys {
     }
     static Stat fstat(FileDescriptor fd) throws IOException { return new Stat(os("fstat", new Class<?>[] { FileDescriptor.class }, fd)); }
     static Stat stat(String path) throws IOException { return new Stat(os("stat", new Class<?>[] { String.class }, path)); }
+    static void chmod(String path, int mode) throws IOException { os("chmod", new Class<?>[] { String.class, int.class }, path, mode); }
 
     static FileDescriptor open(String path, int flags, int mode) throws IOException {
         return (FileDescriptor) os("open", new Class<?>[] { String.class, int.class, int.class }, path, flags | O_CLOEXEC, mode);

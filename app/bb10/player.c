@@ -291,6 +291,8 @@ static void on_abort(int sig, siginfo_t *info, void *context)
 static bool g_background;
 static pthread_t g_main_loop;                     /* main's */
 static char g_front_name[256];                    /* the app's package */
+static volatile int g_push_foreground;            /* the app's window is in front, for the pnsagent bridge */
+static char g_bridge_package[256];
 pthread_t player_main_loop(void) { return g_main_loop; }
 
 static void start_again(void)
@@ -658,6 +660,16 @@ static void flag_taps(void)
  */
 static volatile int g_flags_there;
 
+static bool bridge_message_staged(void *user, const player_push_message *message)
+{
+    (void)user;
+    if (!player_push_stage_message(message)) {
+        player_log("messages: a message for %s from pnsagent could not be staged", message->package);
+        return false;
+    }
+    return true;
+}
+
 static void *flags_main(void *unused)
 {
     char path[1100];
@@ -667,12 +679,20 @@ static void *flags_main(void *unused)
     player_thread_works();
     snprintf(path, sizeof(path), "%s/flags", g_player.data_dir);
     for (;;) {
+        int staged;
         if (stat(path, &st) == 0 && (st.st_mtime != was || time(NULL) - st.st_mtime < 3)) {
             was = st.st_mtime;
             g_flags_there = 1;
             player_wake();
         }
         player_push_look();
+        if (g_push_foreground && !g_background && g_bridge_package[0] && megler_running()) {
+            staged = player_push_drain(g_bridge_package, "foreground", bridge_message_staged, NULL);
+            if (staged > 0) {
+                player_log("messages: %d from pnsagent staged for the app", staged);
+                megler_start_activity(MEGLER_PUSH_REQUEST);
+            }
+        }
         usleep(500000);
     }
     return NULL;
@@ -704,6 +724,18 @@ static void report_string(const char *report, const char *key, char *out, size_t
     if (!e || (size_t)(e - p) >= cap) return;
     memcpy(out, p, (size_t)(e - p));
     out[e - p] = 0;
+}
+
+static int report_int(const char *report, const char *key, int fallback)
+{
+    char pat[64];
+    const char *p;
+    if (!report) return fallback;
+    snprintf(pat, sizeof(pat), "\"%s\":", key);
+    p = strstr(report, pat);
+    if (!p) return fallback;
+    p += strlen(pat);
+    return atoi(p);
 }
 
 /*
@@ -1056,6 +1088,7 @@ static char g_front_name[256];
 static void in_front(bool now)
 {
     player_in_front(g_front_name, now);
+    g_push_foreground = now;
     if (g_front_name[0]) player_push_state(g_front_name, now ? "foreground" : "background");
 }
 
@@ -1280,7 +1313,8 @@ int main(int argc, char **argv)
     const char *apk = NULL, *root = NULL, *apps = NULL, *storage_arg = NULL, *splits = NULL, *beside = NULL;
     char log_path[1100], storage[1100];
     int density = 0, i, quit = 0;             /* (0: by the screen, density_of) */
-    char *report, package[256], label[256], held[32];
+    char *report, package[256], label[256], held[32], version_name[128];
+    int app_version = 0, target_sdk = 0;
     static char code[1100];
     bool java, compile = false, more = false, in_place = false, second = false, light = false, push_meta_done = false, pushed = false;
 
@@ -1429,6 +1463,9 @@ int main(int argc, char **argv)
     report_string(report, "package", package, sizeof(package));
     report_string(report, "label", label, sizeof(label));
     report_string(report, "orientation", held, sizeof(held));
+    report_string(report, "versionName", version_name, sizeof(version_name));
+    app_version = report_int(report, "versionCode", 0);
+    target_sdk = report_int(report, "targetSdk", 0);
     player_permissions_app(package, label);
     if (java) player_phonewatch(package, report);
     free(report);
@@ -1472,6 +1509,9 @@ int main(int argc, char **argv)
     virtualkeyboard_request_events(0);
     wake_begin();
 
+    snprintf(g_bridge_package, sizeof(g_bridge_package), "%s", package);
+    if (java) player_push_begin(package, storage);
+    player_notices_host(package[0] ? package : NULL);
     background_check(0);
     if (pushed) {
         /* (By megler-push, for the messages the app has: as for another app's request, and no window of it is ever seen.) */
@@ -1485,7 +1525,7 @@ int main(int argc, char **argv)
     snprintf(g_storage_package, sizeof(g_storage_package), "%s", package);
     snprintf(g_storage_apk, sizeof(g_storage_apk), "%s", apk);
     snprintf(g_front_name, sizeof(g_front_name), "%s", package);
-    if (package[0]) player_push_state(package, "start");
+    if (package[0]) player_push_state(package, g_background ? "background" : "start");
     if (!g_background) in_front(true);       /* (from its start on; then as its window is: win_shown) */
     data_lock();
     if (data_holder() > 0) {
@@ -1502,7 +1542,6 @@ int main(int argc, char **argv)
         log_to_shared(package);
         player_push_alone();
     }
-    if (java) player_push_begin(package, storage);
     if (java && !g_background) {
         char key[24];
         if (player_hub_pressed(key, sizeof(key))) player_notice_pressed(key);
@@ -1613,7 +1652,7 @@ int main(int argc, char **argv)
             const char *appdir = apps && apps[0] ? apps : "/accounts/1000/shared/misc/megler/apps";
             snprintf(icon, sizeof(icon), "%s/%s.png", appdir, package);
             snprintf(invocation, sizeof(invocation), "megler.%s.open", package);
-            player_push_metadata(package, label, icon, invocation, player_notices_allowed());
+            player_push_metadata_extra(package, label, icon, invocation, player_notices_allowed(), app_version, target_sdk, version_name);
             push_meta_done = true;
         }
         player_volume_apply();

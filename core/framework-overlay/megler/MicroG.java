@@ -1288,6 +1288,7 @@ public final class MicroG {
 
     public static boolean bind(Context from, Intent intent, ServiceConnection conn) {
         if (!mayBeGms(intent)) return false;
+        if (PushBridge.bind(from, intent, conn)) return true;
         // (The app's own binding of Google Play services' location API settles Google Location Accuracy: megler.LocationAccuracy.)
         LocationAccuracy.bound(from, intent.getAction());
         if (MgcAgent.active()) return MgcAgent.bind(from, intent, conn);
@@ -1401,6 +1402,7 @@ public final class MicroG {
         try { return (String) Intent.class.getMethod("getIdentifier").invoke(i); } catch (Throwable t) { return null; }
     }
     public static boolean unbind(ServiceConnection conn) {
+        if (PushBridge.unbind(conn)) return true;
         if (MgcAgent.active() && MgcAgent.unbind(conn)) return true;
         if (Ipc.unbind(conn)) return true;   // (bound in their own process, as bind does where they run there)
         // (Nothing is bound to GmsCore before it was read: Android System WebView's unbinding of its own service had Aurora
@@ -1459,6 +1461,7 @@ public final class MicroG {
     }
     public static ComponentName start(Context from, Intent intent) {
         if (!mayBeGms(intent)) return null;
+        if (PushBridge.handleStart(from, intent)) return new ComponentName(GooglePackages.GMS, "org.microg.gms.gcm.PushRegisterService");
         if (MgcAgent.active()) return MgcAgent.start(from, intent);
         MicroG g = get(); Entry e = g == null ? null : g.find(intent, GooglePackages.GMS.equals(from.getPackageName()));
         if (e == null || icingRefused(intent, e.info.name)) return null;

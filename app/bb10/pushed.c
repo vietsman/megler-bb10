@@ -9,6 +9,7 @@
  * its number down, and the one that is opened ends it first.
  */
 #include "player.h"
+#include "pushbridge.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -61,6 +62,7 @@ void player_push_begin(const char *package, const char *storage)
     snprintf(g_package, sizeof(g_package), "%s", package);
     megler_set_push_elsewhere(elsewhere());
     snprintf(g_folder, sizeof(g_folder), "%s/services/data/push/%s", storage, package);
+    player_push_bridge_begin(storage);
 }
 
 /* The chat of the app's that was pressed in the Hub a moment ago (app/bb10-push/hub.c), told once: the app was opened for it, or brought to the front. */

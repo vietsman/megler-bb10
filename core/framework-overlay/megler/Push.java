@@ -18,6 +18,7 @@
 package megler;
 
 import android.content.BroadcastReceiver;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.os.Handler;
@@ -30,6 +31,8 @@ import java.io.FileInputStream;
 import java.io.InputStreamReader;
 import java.util.ArrayList;
 import java.util.Arrays;
+import org.json.JSONArray;
+import org.json.JSONObject;
 
 public final class Push {
     private Push() {}
@@ -80,11 +83,33 @@ public final class Push {
         String[] names = folder.list();
         if (names == null) return;
         Arrays.sort(names);                                     // (a message's name begins with its second)
-        int n = 0;
+        int n = 0, clicks = 0;
         long oldest = 0;
         for (String name : names) {
             if (name.indexOf('.') >= 0) continue;               // (one that is being written)
             File f = new File(folder, name);
+            if (name.startsWith("m-") || name.startsWith("c-")) {
+                // (the pnsagent/microB bridge: Megler's C side stages its JSON message or click here)
+                String text = null;
+                try { text = new String(java.nio.file.Files.readAllBytes(f.toPath()), "UTF-8"); }
+                catch (Exception e) { Log.w(TAG, "a bridge file that could not be read: " + e); continue; }
+                if (!f.delete() && f.exists()) { Log.w(TAG, "a bridge file that cannot be taken: it is left"); continue; }
+                try {
+                    JSONObject o = new JSONObject(text);
+                    if (name.startsWith("c-")) {
+                        deliverClick(o);
+                        clicks++;
+                    } else {
+                        Intent i = jsonIntent(o);
+                        if (i == null) continue;
+                        n++;
+                        long sent = i.getLongExtra("google.sent_time", 0);
+                        if (sent > 0 && (oldest == 0 || sent < oldest)) oldest = sent;
+                        broadcast(i);
+                    }
+                } catch (Exception e) { Log.w(TAG, "a bridge file that is none: " + e); }
+                continue;
+            }
             Intent i;
             try { i = intent(f); }
             catch (Exception e) { Log.w(TAG, "a message that is none: " + e); i = null; }
@@ -96,6 +121,145 @@ public final class Push {
             broadcast(i);
         }
         if (n > 0) Log.i(TAG, n + " message" + (n == 1 ? "" : "s") + " of Google's for the app" + (oldest > 0 ? ", the oldest sent " + (System.currentTimeMillis() - oldest) / 1000 + " s ago" : ""));
+        if (clicks > 0) Log.i(TAG, clicks + " click" + (clicks == 1 ? "" : "s") + " of Google's for the app");
+    }
+
+    /** A pnsagent bridge message as the intent Google Play services would broadcast for it. */
+    private static Intent jsonIntent(JSONObject m) throws Exception {
+        String from = m.optString("from", "");
+        if (from.isEmpty()) return null;
+        Intent i = new Intent(RECEIVE).setPackage(Native.packageName());
+        i.addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES | Intent.FLAG_RECEIVER_FOREGROUND);
+        addExtras(i, m);
+        return i;
+    }
+
+    private static boolean reserved(String key) {
+        return "from".equals(key) || (key.startsWith("google.") && !key.startsWith("google.c."));
+    }
+
+    private static void putData(Intent i, JSONObject data, boolean onlyMissing) {
+        if (data == null) return;
+        for (java.util.Iterator<String> it = data.keys(); it.hasNext(); ) {
+            String key = it.next();
+            if (key == null || key.isEmpty() || reserved(key)) continue;
+            if (onlyMissing && i.hasExtra(key)) continue;
+            Object v = data.opt(key);
+            if (v == null || v == JSONObject.NULL) continue;
+            i.putExtra(key, v instanceof String ? (String) v : v instanceof JSONArray || v instanceof JSONObject ? v.toString() : String.valueOf(v));
+        }
+    }
+
+    private static void addExtras(Intent i, JSONObject m) {
+        String from = m.optString("from", "");
+        if (!from.isEmpty()) i.putExtra("from", from);
+        String id = m.optString("message_id", "");
+        if (id.isEmpty()) id = m.optString("persistent_id", "");
+        if (!id.isEmpty()) {
+            i.putExtra("google.message_id", id);
+            i.putExtra("message_id", id);
+        }
+        String persistent = m.optString("persistent_id", "");
+        if (!persistent.isEmpty()) i.putExtra("persistent_id", persistent);
+        if (m.has("sent")) i.putExtra("google.sent_time", m.optLong("sent", 0));
+        if (m.has("ttl")) i.putExtra("google.ttl", (int) m.optLong("ttl", 0));
+        String category = m.optString("category", "");
+        if (!category.isEmpty()) i.putExtra("collapse_key", category);
+        i.putExtra("message_type", "gcm");
+        JSONObject data = m.optJSONObject("app_data");
+        if (data != null) {
+            putData(i, data, false);
+            i.putExtra("megler.app_data", data.toString());
+        }
+        String payload = m.optString("payload", "");
+        if (!payload.isEmpty()) {
+            i.putExtra("payload", payload);
+            try {
+                JSONObject p = new JSONObject(payload);
+                if (p.length() > 0) putData(i, p, true);
+            } catch (Exception e) { }
+        }
+        String raw = m.optString("raw_data_base64", "");
+        if (!raw.isEmpty()) {
+            i.putExtra("megler.raw_data_base64", raw);
+            try { i.putExtra("rawData", android.util.Base64.decode(raw, android.util.Base64.DEFAULT)); }
+            catch (Exception e) { }
+        }
+        i.putExtra("megler.push.message", m.toString());
+    }
+
+    private static String clickAction(JSONObject m) {
+        JSONObject data = m.optJSONObject("app_data");
+        String[] keys = { "click_action", "gcm.n.click_action", "gcm.notification.click_action" };
+        for (String key : keys) {
+            String v = data != null ? data.optString(key, "") : "";
+            if (!v.isEmpty()) return v;
+        }
+        String payload = m.optString("payload", "");
+        if (!payload.isEmpty()) {
+            try {
+                JSONObject p = new JSONObject(payload);
+                for (String key : keys) {
+                    String v = p.optString(key, "");
+                    if (!v.isEmpty()) return v;
+                }
+            } catch (Exception e) { }
+        }
+        return "";
+    }
+
+    private static void deliverClick(JSONObject wrapper) throws Exception {
+        final Context app = AppRunner.application();
+        if (app == null) return;
+        final JSONObject marker = wrapper.optJSONObject("marker");
+        final JSONObject msg = wrapper.optJSONObject("message");
+        if (marker == null) { Log.w(TAG, "a click without its marker"); return; }
+        if (!Native.packageName().equals(marker.optString("package", ""))) {
+            Log.w(TAG, "a click for another app was left");
+            return;
+        }
+        String action = msg != null ? clickAction(msg) : "";
+        if (action.isEmpty()) action = marker.optString("click_action", "");
+        Intent i = null;
+        if (!action.isEmpty()) {
+            Intent want = new Intent(action).setPackage(Native.packageName());
+            Manifest.Component c = Manifest.resolve(want);
+            if (c == null) c = Manifest.activity(action);
+            if (c != null) {
+                i = new Intent(action);
+                i.setComponent(new ComponentName(Native.packageName(), c.name));
+            }
+        }
+        if (i == null) {
+            Manifest.Component launcher = Manifest.launcher();
+            if (launcher == null) { Log.w(TAG, "a click and no activity of the app to open"); return; }
+            i = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).setComponent(new ComponentName(Native.packageName(), launcher.name));
+        }
+        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        if (msg != null) addExtras(i, msg);
+        if (!action.isEmpty()) i.putExtra("click_action", action);
+        String from = marker.optString("from", "");
+        if (!from.isEmpty() && !i.hasExtra("from")) i.putExtra("from", from);
+        String mid = marker.optString("message_id", "");
+        if (mid.isEmpty()) mid = marker.optString("persistent_id", "");
+        if (!mid.isEmpty() && !i.hasExtra("google.message_id")) {
+            i.putExtra("google.message_id", mid);
+            i.putExtra("message_id", mid);
+        }
+        String persistent = marker.optString("persistent_id", "");
+        if (!persistent.isEmpty() && !i.hasExtra("persistent_id")) i.putExtra("persistent_id", persistent);
+        String category = marker.optString("category", "");
+        if (!category.isEmpty() && !i.hasExtra("collapse_key")) i.putExtra("collapse_key", category);
+        if (!i.hasExtra("message_type")) i.putExtra("message_type", "gcm");
+        if (marker.has("received")) i.putExtra("megler.received", marker.optLong("received", 0));
+        i.putExtra("megler.fcm.click", marker.toString());
+        i.putExtra("megler.push.kind", "click");
+        if (msg == null) i.putExtra("megler.push.message", marker.toString());
+        final Intent start = i;
+        new Handler(Looper.getMainLooper()).post(() -> {
+            try { AppRunner.startActivity(app, start, -1, null); }
+            catch (Throwable t) { Log.w(TAG, "a click could not open the app: " + t); }
+        });
     }
 
     /** A message's file: a line for each extra, its kind (s a string, i an int, l a long, b bytes in hex), its name, a tab and its value, whose line ends, tabs and backslashes are escaped. */

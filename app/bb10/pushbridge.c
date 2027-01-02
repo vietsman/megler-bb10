@@ -39,6 +39,17 @@
 #define PUSH_ROOT "/accounts/1000/sysdata/pnsagent/bridge"
 #endif
 
+static char g_storage[1100];
+
+void player_push_bridge_begin(const char *storage)
+{
+    if (!storage || !storage[0]) {
+        g_storage[0] = 0;
+        return;
+    }
+    snprintf(g_storage, sizeof(g_storage), "%s", storage);
+}
+
 static bool name_ok(const char *name)
 {
     const char *p;
@@ -90,6 +101,24 @@ static bool write_atomic(const char *path, const char *data, size_t len)
         unlink(tmp);
         return false;
     }
+    return true;
+}
+
+static bool mkdir_shared(const char *path)
+{
+    struct stat st;
+    if (mkdir(path, 0777) == 0) chmod(path, 0777);
+    return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+static bool spool_folder(const char *package, char *out, size_t cap)
+{
+    char path[1100];
+    if (!g_storage[0] || !name_ok(package) || !cap) return false;
+    if (snprintf(path, sizeof(path), "%s/services", g_storage) >= (int)sizeof(path) || !mkdir_shared(path)) return false;
+    if (snprintf(path, sizeof(path), "%s/services/data", g_storage) >= (int)sizeof(path) || !mkdir_shared(path)) return false;
+    if (snprintf(path, sizeof(path), "%s/services/data/push", g_storage) >= (int)sizeof(path) || !mkdir_shared(path)) return false;
+    if (snprintf(out, cap, "%s/services/data/push/%s", g_storage, package) >= (int)cap || !mkdir_shared(out)) return false;
     return true;
 }
 
@@ -408,10 +437,11 @@ void player_push_state(const char *package, const char *state)
     if (n > 0 && n < (int)sizeof(line)) write_atomic(path, line, (size_t)n);
 }
 
-void player_push_metadata(const char *package, const char *label, const char *icon, const char *invocation, bool notifications)
+void player_push_metadata_extra(const char *package, const char *label, const char *icon, const char *invocation, bool notifications,
+                                int app_version, int target_sdk, const char *version_name)
 {
     char dir[600], path[700];
-    char *e_label, *e_icon, *e_inv, *body;
+    char *e_label, *e_icon, *e_inv, *e_ver, *body;
     size_t cap;
     int k;
     if (!name_ok(package)) return;
@@ -420,17 +450,21 @@ void player_push_metadata(const char *package, const char *label, const char *ic
     e_label = json_escape_dup(label);
     e_icon = json_escape_dup(icon);
     e_inv = json_escape_dup(invocation);
-    if (!e_label || !e_icon || !e_inv) {
+    e_ver = json_escape_dup(version_name);
+    if (!e_label || !e_icon || !e_inv || !e_ver) {
         free(e_label);
         free(e_icon);
         free(e_inv);
+        free(e_ver);
         return;
     }
-    cap = strlen(e_label) + strlen(e_icon) + strlen(e_inv) + strlen(package) + 256;
+    cap = strlen(e_label) + strlen(e_icon) + strlen(e_inv) + strlen(e_ver) + strlen(package) + 384;
     body = (char *)malloc(cap);
     if (body) {
-        k = snprintf(body, cap, "{\"package\":\"%s\",\"label\":\"%s\",\"icon\":\"%s\",\"invocation\":\"%s\",\"notifications\":%s,\"pid\":%ld,\"updated\":%lld}\n",
-                     package, e_label, e_icon, e_inv, notifications ? "true" : "false", (long)getpid(), (long long)time(NULL));
+        k = snprintf(body, cap, "{\"package\":\"%s\",\"label\":\"%s\",\"icon\":\"%s\",\"invocation\":\"%s\",\"notifications\":%s,"
+                     "\"app_version\":%d,\"target_sdk\":%d,\"app_version_name\":\"%s\",\"pid\":%ld,\"updated\":%lld}\n",
+                     package, e_label, e_icon, e_inv, notifications ? "true" : "false", app_version, target_sdk, e_ver,
+                     (long)getpid(), (long long)time(NULL));
         if (k > 0 && (size_t)k < cap) {
             snprintf(path, sizeof(path), "%s/%s.json", dir, package);
             write_atomic(path, body, (size_t)k);
@@ -440,6 +474,12 @@ void player_push_metadata(const char *package, const char *label, const char *ic
     free(e_label);
     free(e_icon);
     free(e_inv);
+    free(e_ver);
+}
+
+void player_push_metadata(const char *package, const char *label, const char *icon, const char *invocation, bool notifications)
+{
+    player_push_metadata_extra(package, label, icon, invocation, notifications, 0, 0, "");
 }
 
 static bool json_object_text(const char *s)
@@ -549,7 +589,17 @@ void player_push_message_free(player_push_message *message)
     free(message->payload);
     free(message->raw_data_base64);
     free(message->app_data);
+    free(message->json);
     memset(message, 0, sizeof(*message));
+}
+
+bool player_push_stage_message(const player_push_message *message)
+{
+    char folder[1200], path[1500];
+    if (!message || !message->json || !name_ok(message->id) || !name_ok(message->package)) return false;
+    if (!spool_folder(message->package, folder, sizeof(folder))) return false;
+    if (snprintf(path, sizeof(path), "%s/m-%s", folder, message->id) >= (int)sizeof(path)) return false;
+    return write_atomic(path, message->json, strlen(message->json));
 }
 
 static bool message_parse(const char *json, const char *stem, player_push_message *m)
@@ -586,6 +636,51 @@ static bool ack_exists(const char *id)
     return stat(path, &st) == 0;
 }
 
+char *player_push_message_json(const char *id, const char *package)
+{
+    char path[700];
+    char *json;
+    player_push_message m;
+    if (!name_ok(id) || !name_ok(package)) return NULL;
+    snprintf(path, sizeof(path), "%s/messages/%s.json", PUSH_ROOT, id);
+    json = read_file(path, NULL);
+    if (!json) return NULL;
+    if (!message_parse(json, id, &m) || strcmp(m.package, package)) {
+        player_push_message_free(&m);
+        free(json);
+        return NULL;
+    }
+    player_push_message_free(&m);
+    return json;
+}
+
+bool player_push_stage_click(const player_push_click *click, const char *message_json)
+{
+    static unsigned serial;
+    char folder[1200], path[1500];
+    char *body;
+    size_t cap, len;
+    bool ok;
+    if (!click || !click->json || !name_ok(click->id) || !name_ok(click->package)) return false;
+    if (message_json && !json_object_text(message_json)) return false;
+    if (!spool_folder(click->package, folder, sizeof(folder))) return false;
+    cap = strlen(click->json) + (message_json ? strlen(message_json) : 4) + 256;
+    body = (char *)malloc(cap);
+    if (!body) return false;
+    len = (size_t)snprintf(body, cap, "{\"kind\":\"click\",\"marker\":%s,\"message\":%s}\n", click->json, message_json ? message_json : "null");
+    if (len >= cap) {
+        free(body);
+        return false;
+    }
+    if (snprintf(path, sizeof(path), "%s/c-%s-%lld-%u", folder, click->id, (long long)time(NULL), __sync_add_and_fetch(&serial, 1)) >= (int)sizeof(path)) {
+        free(body);
+        return false;
+    }
+    ok = write_atomic(path, body, len);
+    free(body);
+    return ok;
+}
+
 int player_push_drain(const char *package, const char *state, player_push_message_fn callback, void *user)
 {
     char dir[600];
@@ -616,7 +711,7 @@ int player_push_drain(const char *package, const char *state, player_push_messag
             free(json);
             continue;
         }
-        free(json);
+        m.json = json;
         if (callback(user, &m) && player_push_ack(m.id, package, "delivered")) delivered++;
         player_push_message_free(&m);
     }
@@ -646,7 +741,7 @@ static char *b64_decode(const void *data, size_t len, size_t *out_len)
     if (!out) return NULL;
     for (i = 0; i < len; i++) {
         int d;
-        if (in[i] == '=') break;
+        if (in[i] == '=' || in[i] == 0) break;
         if (in[i] == ' ' || in[i] == '\n' || in[i] == '\r' || in[i] == '\t') continue;
         d = b64_digit(in[i]);
         if (d < 0) {

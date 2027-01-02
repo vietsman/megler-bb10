@@ -300,6 +300,61 @@ void player_notice_pressed(const char *key)
     answer(key, MEGLER_NOTIFICATION_PRESSED);
 }
 
+static bool package_ok(const char *name)
+{
+    const char *p;
+    if (!name || !name[0] || name[0] == '.' || strlen(name) > 200) return false;
+    for (p = name; *p; p++)
+        if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9') || *p == '.' || *p == '_' || *p == '-'))
+            return false;
+    return true;
+}
+
+static bool own_package(char *out, size_t cap)
+{
+    const char *mine = g_target;
+    size_t len;
+    if (!cap || !mine[0] || strncmp(mine, "megler.", 7) || strlen(mine) <= 12 || strcmp(mine + strlen(mine) - 5, ".open")) return false;
+    len = strlen(mine) - 12;
+    if (len >= cap) return false;
+    memcpy(out, mine + 7, len);
+    out[len] = 0;
+    return package_ok(out);
+}
+
+/* An FCM notification pnsagent posted was pressed: its click is staged for the app and acknowledged. */
+static bool fcm_click(const void *data, size_t len)
+{
+    player_push_click click;
+    char own[200];
+    char *message;
+    if (!player_push_click_parse(data, len, &click)) {
+        player_log("notifications: an FCM notification's click marker could not be read");
+        return true;
+    }
+    if (!own_package(own, sizeof(own))) {
+        player_log("notifications: an FCM notification was pressed before the app's target was known");
+        player_push_click_free(&click);
+        return true;
+    }
+    if (strcmp(own, click.package)) {
+        player_log("notifications: an FCM notification for another app was pressed");
+        player_push_click_free(&click);
+        return true;
+    }
+    message = player_push_message_json(click.id, click.package);
+    if (player_push_stage_click(&click, message)) {
+        if (player_push_ack(click.id, click.package, "clicked")) player_log("notifications: an FCM notification was pressed");
+        else player_log("notifications: an FCM notification's ack could not be written");
+        megler_start_activity(MEGLER_PUSH_REQUEST);
+    } else {
+        player_log("notifications: an FCM notification's click could not be staged for the app");
+    }
+    free(message);
+    player_push_click_free(&click);
+    return true;
+}
+
 /* An invocation of this app's that an item of the Hub made (show_now's data): taken; others left as they are. */
 bool player_notices_invoked(bps_event_t *ev)
 {
@@ -308,29 +363,11 @@ bool player_notices_invoked(bps_event_t *ev)
     const int n = inv ? navigator_invoke_invocation_get_data_length(inv) : 0, prefix = (int)strlen(MEGLER_NOTIFICATION_PREFIX);
     const char *type = inv ? navigator_invoke_invocation_get_type(inv) : NULL;
     char key[24];
-    if (type && !strcmp(type, "application/vnd.megler.fcm")) {
-        player_push_click click;
-        if (player_push_click_parse(data, n > 0 ? (size_t)n : 0, &click)) {
-            const char *mine = g_target;
-            if (!strncmp(mine, "megler.", 7) && strlen(mine) > 12 && !strcmp(mine + strlen(mine) - 5, ".open")) {
-                char own[200];
-                size_t len = strlen(mine) - 12;
-                if (len >= sizeof(own)) len = sizeof(own) - 1;
-                memcpy(own, mine + 7, len);
-                own[len] = 0;
-                if (strcmp(own, click.package)) {
-                    player_log("notifications: an FCM notification for another app was pressed");
-                    player_push_click_free(&click);
-                    return true;
-                }
-            }
-            if (player_push_ack(click.id, click.package, "clicked")) player_log("notifications: an FCM notification was pressed");
-            else player_log("notifications: an FCM notification's ack could not be written");
-            player_push_click_free(&click);
-        } else {
-            player_log("notifications: an FCM notification's click marker could not be read");
-        }
-        return true;
+    if (type && !strcmp(type, "application/vnd.megler.fcm")) return fcm_click(data, n > 0 ? (size_t)n : 0);
+    if (type && !strcmp(type, "application/x-megler") && data && n > prefix && strncmp(data, MEGLER_NOTIFICATION_PREFIX, (size_t)prefix)
+        && (data[0] == '{' || (n >= 4 && !memcmp(data, "eyJ", 3)))) {
+        /* (pnsagent may use Megler's existing invoke type: its payload is the JSON marker, raw or base64.) */
+        return fcm_click(data, (size_t)n);
     }
     if (!data || n <= prefix || n - prefix >= (int)sizeof(key) || strncmp(data, MEGLER_NOTIFICATION_PREFIX, (size_t)prefix)) return false;
     memcpy(key, data + prefix, (size_t)(n - prefix));

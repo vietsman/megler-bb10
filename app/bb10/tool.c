@@ -338,7 +338,8 @@ static int tool_bar(int argc, char **argv)
              "  <asset path=\"megler-player\" entry=\"true\" type=\"Qnx/Elf\">megler-player</asset>\n"
              "  <asset path=\"icon.png\">icon.png</asset>\n"
              "  <invoke-target id=\"%s.open\"><invoke-target-type>application</invoke-target-type>"
-             "<filter><action>bb.action.OPEN</action><mime-type>application/x-megler</mime-type></filter></invoke-target>\n"
+             "<filter><action>bb.action.OPEN</action><mime-type>application/x-megler</mime-type></filter>"
+             "<filter><action>bb.action.OPEN</action><mime-type>application/vnd.megler.fcm</mime-type></filter></invoke-target>\n"
              "  <invoke-target id=\"%s.background\"><invoke-target-type>card.previewer</invoke-target-type>"
              "<filter><action>bb.action.OPEN</action><mime-type>application/x-megler-background</mime-type></filter></invoke-target>\n"
              "</qnx>\n",
@@ -355,7 +356,7 @@ static int tool_bar(int argc, char **argv)
              "Entry-Point-User-Actions: access_shared,access_internet,record_audio,use_camera,access_location_services,read_device_identifying_information,%saccess_wifi_public,post_notification,set_audio_volume%s%s\n"
              "Entry-Point-System-Actions: run_native\n\n"
              "Invoke-Target-Key: %s.open\nInvoke-Target-Entry-Point-Ref: e1\nInvoke-Target-Type: application\n"
-             "Invoke-Target-Filter: actions=bb.action.OPEN;types=application/x-megler;\n\n"
+             "Invoke-Target-Filter: actions=bb.action.OPEN;types=application/x-megler,application/vnd.megler.fcm;\n\n"
              /* (the app started out of sight for another app's request, as a child card of that app's: player.c) */
              "Invoke-Target-Key: %s.background\nInvoke-Target-Entry-Point-Ref: e1\nInvoke-Target-Type: card.previewer\n"
              "Invoke-Target-Filter: actions=bb.action.OPEN;types=application/x-megler-background;\n\n",
