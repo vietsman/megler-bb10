@@ -13,6 +13,8 @@
  *   pressed  The item opens the app by its invoke target megler.<package>.open, which every BAR of Megler's has, with
  *            MEGLER_NOTIFICATION_PREFIX and the key as its data. An app that runs comes to the front and opens the page
  *            (megler_notification_answer); one that does not is started, and opens it as megler_start_activity's.
+ *            A notification pnsagent posted for a closed app (application/vnd.megler.fcm) carries the base64 click
+ *            marker as its data: its message is acked clicked here.
  *
  * An item of the Hub has neither buttons nor pictures: an ordinary notification's buttons and its field for a reply are to
  * be found in the app, on the page it opens. The app tells from its own threads; BPS's calls are the main loop's
@@ -21,6 +23,7 @@
  * notifications are off. What a notification says is the user's: it is in no line of the log.
  */
 #include "player.h"
+#include "pushbridge.h"
 
 #include <bps/navigator.h>
 #include <bps/navigator_invoke.h>
@@ -289,7 +292,18 @@ bool player_notices_invoked(bps_event_t *ev)
     const navigator_invoke_invocation_t *inv = navigator_invoke_event_get_invocation(ev);
     const char *data = inv ? (const char *)navigator_invoke_invocation_get_data(inv) : NULL;
     const int n = inv ? navigator_invoke_invocation_get_data_length(inv) : 0, prefix = (int)strlen(MEGLER_NOTIFICATION_PREFIX);
+    const char *type = inv ? navigator_invoke_invocation_get_type(inv) : NULL;
     char key[24];
+    if (type && !strcmp(type, "application/vnd.megler.fcm")) {
+        char package[200], id[128];
+        if (player_push_click(data, n > 0 ? (size_t)n : 0, package, sizeof(package), id, sizeof(id))) {
+            player_push_ack(id, package, "clicked");
+            player_log("notifications: an FCM notification was pressed");
+        } else {
+            player_log("notifications: an FCM notification's click marker could not be read");
+        }
+        return true;
+    }
     if (!data || n <= prefix || n - prefix >= (int)sizeof(key) || strncmp(data, MEGLER_NOTIFICATION_PREFIX, (size_t)prefix)) return false;
     memcpy(key, data + prefix, (size_t)(n - prefix));
     key[n - prefix] = 0;
