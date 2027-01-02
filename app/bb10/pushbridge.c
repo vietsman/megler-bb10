@@ -16,16 +16,18 @@
  *   .../acks/<id>.json                                          Megler's delivered/clicked/dismissed ack; pnsagent
  *                                                               removes both the message and the ack
  *
- * The bridge root lives in the stock pnsagent sysdata directory; the pnsagent addon creates and owns it
- * (pnsagent:1000_shared, mode 2770) with a devuser ACL on the bridge and its subdirectories. /accounts/1000/sysdata and
+ * The bridge root and its subdirectories are created and owned by the pnsagent addon (pnsagent:1000_shared, mode 2770,
+ * with a devuser ACL); Megler only reads and writes inside them. /accounts/1000/sysdata and
  * /accounts/1000/sysdata/pnsagent carry traverse ACLs for devuser so the player can reach it.
- * Files are written atomically (temporary and rename), mode 0666: QNX checks write permission on the file itself when
- * unlinking, so both users must be able to write files the other side creates. A reader never sees half a line.
+ * Files are written atomically (unique temporary file and rename), mode 0666: QNX checks write permission on the file
+ * itself when unlinking, so both users must be able to write files the other side creates. A reader never sees half a
+ * line.
  */
 #include "pushbridge.h"
 
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -40,50 +42,50 @@
 static bool name_ok(const char *name)
 {
     const char *p;
-    if (!name || !name[0] || strlen(name) > 200) return false;
+    if (!name || !name[0] || name[0] == '.' || strlen(name) > 200) return false;
+    if (!strcmp(name, ".") || !strcmp(name, "..")) return false;
     for (p = name; *p; p++)
         if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9') || *p == '.' || *p == '_' || *p == '-'))
             return false;
     return true;
 }
 
-static void ensure_dirs(const char *path)
+static bool dir_ok(const char *path)
 {
-    char buf[600];
-    size_t n = strlen(path), i;
-    if (n >= sizeof(buf)) return;
-    memcpy(buf, path, n + 1);
-    for (i = 1; i <= n; i++) {
-        if (buf[i] == '/' || buf[i] == 0) {
-            char saved = buf[i];
-            buf[i] = 0;
-            if (mkdir(buf, 0777) == 0) {
-                chmod(buf, 0777);
-            } else if (errno != EEXIST) {
-                /* (a parent that cannot be made: the write below fails and says so) */
-            }
-            buf[i] = saved;
-        }
-    }
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
 }
 
 static bool write_atomic(const char *path, const char *data, size_t len)
 {
-    char tmp[700];
-    FILE *f;
-    if (snprintf(tmp, sizeof(tmp), "%s.new", path) >= (int)sizeof(tmp)) return false;
-    f = fopen(tmp, "wb");
-    if (!f) return false;
-    if (fwrite(data, 1, len, f) != len) {
-        fclose(f);
+    static unsigned temp_seq;
+    char tmp[720], dir[700];
+    const char *slash = strrchr(path, '/');
+    const char *base = slash ? slash + 1 : path;
+    size_t dir_len = slash ? (size_t)(slash - path) : 0;
+    int fd, n, k;
+    if (dir_len >= sizeof(dir) || snprintf(tmp, sizeof(tmp), "%.*s/.%s.%ld.%u.tmp", (int)dir_len, path, base, (long)getpid(),
+                                            __sync_add_and_fetch(&temp_seq, 1)) >= (int)sizeof(tmp))
+        return false;
+    fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL, 0666);
+    if (fd < 0) return false;
+    if (fchmod(fd, 0666) != 0) {
+        close(fd);
         unlink(tmp);
         return false;
     }
-    if (fclose(f) != 0) {
+    for (n = 0; n < (int)len; n += k) {
+        k = (int)write(fd, data + n, len - (size_t)n);
+        if (k <= 0) {
+            close(fd);
+            unlink(tmp);
+            return false;
+        }
+    }
+    if (close(fd) != 0) {
         unlink(tmp);
         return false;
     }
-    chmod(tmp, 0666);
     if (rename(tmp, path) != 0) {
         unlink(tmp);
         return false;
@@ -124,6 +126,243 @@ static char *read_file(const char *path, size_t *len_out)
     return buf;
 }
 
+static const char *skip_ws(const char *p)
+{
+    while (p && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) p++;
+    return p;
+}
+
+static const char *skip_string(const char *p)
+{
+    if (!p || *p != '"') return NULL;
+    p++;
+    while (*p && *p != '"') {
+        if (*p == '\\') {
+            if (!p[1]) return NULL;
+            p += 2;
+        } else {
+            p++;
+        }
+    }
+    return *p == '"' ? p + 1 : NULL;
+}
+
+static const char *skip_value(const char *p)
+{
+    p = skip_ws(p);
+    if (!p || !*p) return NULL;
+    if (*p == '"') return skip_string(p);
+    if (*p == '{' || *p == '[') {
+        char open = *p, close = open == '{' ? '}' : ']';
+        int depth = 0;
+        while (*p) {
+            if (*p == '"') {
+                p = skip_string(p);
+                if (!p) return NULL;
+                continue;
+            }
+            if (*p == open) depth++;
+            else if (*p == close && --depth == 0) return p + 1;
+            p++;
+        }
+        return NULL;
+    }
+    {
+        const char *start = p;
+        while (*p && *p != ',' && *p != '}' && *p != ']' && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') p++;
+        return p > start ? p : NULL;
+    }
+}
+
+static const char *json_value(const char *json, const char *key)
+{
+    const char *p = skip_ws(json);
+    size_t key_len;
+    if (!p || *p != '{' || !key) return NULL;
+    key_len = strlen(key);
+    p++;
+    for (;;) {
+        const char *k, *kend, *val;
+        p = skip_ws(p);
+        if (!p || *p == '}') return NULL;
+        if (*p != '"') return NULL;
+        k = p + 1;
+        kend = skip_string(p);
+        if (!kend) return NULL;
+        p = skip_ws(kend);
+        if (!p || *p != ':') return NULL;
+        val = skip_ws(p + 1);
+        if (!val) return NULL;
+        if ((size_t)(kend - 1 - k) == key_len && !memcmp(k, key, key_len)) return val;
+        p = skip_value(val);
+        if (!p) return NULL;
+        p = skip_ws(p);
+        if (!p) return NULL;
+        if (*p == ',') {
+            p++;
+            continue;
+        }
+        return NULL;
+    }
+}
+
+static int hex_digit(unsigned char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static size_t utf8_put(char *out, size_t cap, size_t n, unsigned cp)
+{
+    if (cp < 0x80) {
+        if (n + 1 >= cap) return (size_t)-1;
+        out[n++] = (char)cp;
+    } else if (cp < 0x800) {
+        if (n + 2 >= cap) return (size_t)-1;
+        out[n++] = (char)(0xC0 | (cp >> 6));
+        out[n++] = (char)(0x80 | (cp & 0x3F));
+    } else if (cp < 0x10000) {
+        if (n + 3 >= cap) return (size_t)-1;
+        out[n++] = (char)(0xE0 | (cp >> 12));
+        out[n++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        out[n++] = (char)(0x80 | (cp & 0x3F));
+    } else {
+        if (n + 4 >= cap) return (size_t)-1;
+        out[n++] = (char)(0xF0 | (cp >> 18));
+        out[n++] = (char)(0x80 | ((cp >> 12) & 0x3F));
+        out[n++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        out[n++] = (char)(0x80 | (cp & 0x3F));
+    }
+    return n;
+}
+
+static bool json_string(const char *json, const char *key, char *out, size_t cap)
+{
+    const char *p = json_value(json, key);
+    size_t n = 0;
+    if (!p || *p != '"' || !cap) return false;
+    p++;
+    while (*p && *p != '"') {
+        unsigned cp;
+        if (*p == '\\') {
+            if (!p[1]) return false;
+            p++;
+            switch (*p) {
+            case '"': case '\\': case '/': cp = (unsigned char)*p; p++; break;
+            case 'b': cp = '\b'; p++; break;
+            case 'f': cp = '\f'; p++; break;
+            case 'n': cp = '\n'; p++; break;
+            case 'r': cp = '\r'; p++; break;
+            case 't': cp = '\t'; p++; break;
+            case 'u': {
+                int i, d;
+                cp = 0;
+                p++;
+                for (i = 0; i < 4; i++) {
+                    d = hex_digit((unsigned char)p[i]);
+                    if (d < 0) return false;
+                    cp = (cp << 4) | (unsigned)d;
+                }
+                p += 4;
+                if (cp >= 0xD800 && cp <= 0xDBFF) {
+                    unsigned low = 0;
+                    if (p[0] == '\\' && p[1] == 'u') {
+                        for (i = 0; i < 4; i++) {
+                            d = hex_digit((unsigned char)p[2 + i]);
+                            if (d < 0) return false;
+                            low = (low << 4) | (unsigned)d;
+                        }
+                        if (low >= 0xDC00 && low <= 0xDFFF) {
+                            cp = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00);
+                            p += 6;
+                        } else {
+                            cp = 0xFFFD;
+                        }
+                    } else {
+                        cp = 0xFFFD;
+                    }
+                } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+                    cp = 0xFFFD;
+                }
+                break;
+            }
+            default: return false;
+            }
+        } else {
+            cp = (unsigned char)*p++;
+        }
+        n = utf8_put(out, cap, n, cp);
+        if (n == (size_t)-1) return false;
+    }
+    if (*p != '"') return false;
+    out[n] = 0;
+    return true;
+}
+
+static char *json_string_dup(const char *json, const char *key)
+{
+    const char *p = json_value(json, key), *end;
+    char *buf;
+    size_t raw;
+    if (!p || *p != '"') return NULL;
+    end = skip_string(p);
+    if (!end) return NULL;
+    raw = (size_t)(end - p);
+    buf = (char *)malloc(raw + 1);
+    if (!buf) return NULL;
+    if (!json_string(json, key, buf, raw + 1)) {
+        free(buf);
+        return NULL;
+    }
+    return buf;
+}
+
+static char *json_object_dup(const char *json, const char *key)
+{
+    const char *p = json_value(json, key), *end;
+    char *buf;
+    size_t len;
+    if (!p) return NULL;
+    if (*p == '"') return json_string_dup(json, key);
+    if (*p != '{') return NULL;
+    end = skip_value(p);
+    if (!end) return NULL;
+    len = (size_t)(end - p);
+    buf = (char *)malloc(len + 1);
+    if (!buf) return NULL;
+    memcpy(buf, p, len);
+    buf[len] = 0;
+    return buf;
+}
+
+static bool json_bool(const char *json, const char *key, bool *out)
+{
+    const char *p = json_value(json, key);
+    if (!p) return false;
+    if (!strncmp(p, "true", 4) && !((p[4] >= 'a' && p[4] <= 'z') || (p[4] >= '0' && p[4] <= '9'))) {
+        *out = true;
+        return true;
+    }
+    if (!strncmp(p, "false", 5) && !((p[5] >= 'a' && p[5] <= 'z') || (p[5] >= '0' && p[5] <= '9'))) {
+        *out = false;
+        return true;
+    }
+    return false;
+}
+
+static long long json_long(const char *json, const char *key, long long fallback)
+{
+    const char *p = json_value(json, key);
+    char *end;
+    long long v;
+    if (!p) return fallback;
+    errno = 0;
+    v = strtoll(p, &end, 10);
+    return end == p || errno ? fallback : v;
+}
+
 static size_t json_escape(char *out, size_t cap, const char *s)
 {
     size_t n = 0;
@@ -145,263 +384,119 @@ static size_t json_escape(char *out, size_t cap, const char *s)
     return n;
 }
 
-static const char *json_value(const char *json, const char *key)
+static char *json_escape_dup(const char *s)
 {
-    char pattern[160];
-    const char *p;
-    if (!json || !key || snprintf(pattern, sizeof(pattern), "\"%s\"", key) >= (int)sizeof(pattern)) return NULL;
-    p = strstr(json, pattern);
-    while (p) {
-        const char *q = p + strlen(pattern);
-        while (*q == ' ' || *q == '\t' || *q == '\n' || *q == '\r') q++;
-        if (*q == ':') {
-            q++;
-            while (*q == ' ' || *q == '\t' || *q == '\n' || *q == '\r') q++;
-            return q;
-        }
-        p = strstr(p + 1, pattern);
-    }
-    return NULL;
-}
-
-static int hex_digit(unsigned char c)
-{
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
-}
-
-static size_t utf8_put(char *out, size_t cap, size_t n, unsigned cp)
-{
-    if (cp < 0x80) {
-        if (n + 1 < cap) out[n++] = (char)cp;
-    } else if (cp < 0x800) {
-        if (n + 2 < cap) {
-            out[n++] = (char)(0xC0 | (cp >> 6));
-            out[n++] = (char)(0x80 | (cp & 0x3F));
-        }
-    } else if (cp < 0x10000) {
-        if (n + 3 < cap) {
-            out[n++] = (char)(0xE0 | (cp >> 12));
-            out[n++] = (char)(0x80 | ((cp >> 6) & 0x3F));
-            out[n++] = (char)(0x80 | (cp & 0x3F));
-        }
-    } else {
-        if (n + 4 < cap) {
-            out[n++] = (char)(0xF0 | (cp >> 18));
-            out[n++] = (char)(0x80 | ((cp >> 12) & 0x3F));
-            out[n++] = (char)(0x80 | ((cp >> 6) & 0x3F));
-            out[n++] = (char)(0x80 | (cp & 0x3F));
-        }
-    }
-    return n;
-}
-
-static bool json_string(const char *json, const char *key, char *out, size_t cap)
-{
-    const char *p = json_value(json, key);
-    size_t n = 0;
-    if (!p || *p != '"') return false;
-    p++;
-    while (*p && *p != '"') {
-        unsigned cp;
-        if (*p == '\\') {
-            p++;
-            switch (*p) {
-            case '"': case '\\': case '/': cp = (unsigned char)*p; p++; break;
-            case 'b': cp = '\b'; p++; break;
-            case 'f': cp = '\f'; p++; break;
-            case 'n': cp = '\n'; p++; break;
-            case 'r': cp = '\r'; p++; break;
-            case 't': cp = '\t'; p++; break;
-            case 'u': {
-                int i;
-                cp = 0;
-                p++;
-                for (i = 0; i < 4; i++) {
-                    int d = hex_digit((unsigned char)p[i]);
-                    if (d < 0) break;
-                    cp = (cp << 4) | (unsigned)d;
-                }
-                p += i;
-                if (cp >= 0xD800 && cp <= 0xDBFF && p[0] == '\\' && p[1] == 'u') {
-                    int j, d;
-                    unsigned low = 0;
-                    for (j = 0; j < 4; j++) {
-                        d = hex_digit((unsigned char)p[2 + j]);
-                        if (d < 0) break;
-                        low = (low << 4) | (unsigned)d;
-                    }
-                    if (j == 4 && low >= 0xDC00 && low <= 0xDFFF) {
-                        cp = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00);
-                        p += 6;
-                    }
-                }
-                break;
-            }
-            default: cp = (unsigned char)*p; p++; break;
-            }
-        } else {
-            cp = (unsigned char)*p++;
-        }
-        n = utf8_put(out, cap, n, cp);
-    }
-    if (*p != '"') return false;
-    if (n >= cap) n = cap ? cap - 1 : 0;
-    out[n] = 0;
-    return true;
-}
-
-static char *json_string_dup(const char *json, const char *key)
-{
-    const char *p = json_value(json, key);
-    const char *start;
-    size_t len;
-    char *buf;
-    if (!p || *p != '"') return NULL;
-    start = p;
-    p++;
-    while (*p && *p != '"') {
-        if (*p == '\\' && p[1]) p += 2;
-        else p++;
-    }
-    if (*p != '"') return NULL;
-    len = (size_t)(p - start) + 1;
-    buf = (char *)malloc(len + 1);
-    if (!buf) return NULL;
-    if (!json_string(json, key, buf, len + 1)) {
-        free(buf);
+    size_t len = strlen(s ? s : "");
+    char *out = (char *)malloc(len * 6 + 1);
+    if (!out) return NULL;
+    if (json_escape(out, len * 6 + 1, s) >= len * 6 + 1) {
+        free(out);
         return NULL;
     }
-    return buf;
-}
-
-static char *json_object_dup(const char *json, const char *key)
-{
-    const char *p = json_value(json, key);
-    const char *start;
-    int depth = 0, in_string = 0, escape = 0;
-    size_t len;
-    char *buf;
-    if (!p) return NULL;
-    if (*p == '"') return json_string_dup(json, key);
-    if (*p != '{') return NULL;
-    start = p;
-    for (; *p; p++) {
-        if (in_string) {
-            if (escape) escape = 0;
-            else if (*p == '\\') escape = 1;
-            else if (*p == '"') in_string = 0;
-        } else if (*p == '"') {
-            in_string = 1;
-        } else if (*p == '{') {
-            depth++;
-        } else if (*p == '}') {
-            if (--depth == 0) {
-                p++;
-                break;
-            }
-        }
-    }
-    if (depth != 0) return NULL;
-    len = (size_t)(p - start);
-    buf = (char *)malloc(len + 1);
-    if (!buf) return NULL;
-    memcpy(buf, start, len);
-    buf[len] = 0;
-    return buf;
-}
-
-static bool json_bool(const char *json, const char *key, bool *out)
-{
-    const char *p = json_value(json, key);
-    if (!p) return false;
-    if (!strncmp(p, "true", 4)) {
-        *out = true;
-        return true;
-    }
-    if (!strncmp(p, "false", 5)) {
-        *out = false;
-        return true;
-    }
-    return false;
-}
-
-static long json_long(const char *json, const char *key, long fallback)
-{
-    const char *p = json_value(json, key);
-    char *end;
-    long v;
-    if (!p) return fallback;
-    v = strtol(p, &end, 10);
-    return end == p ? fallback : v;
+    return out;
 }
 
 void player_push_state(const char *package, const char *state)
 {
     char dir[600], path[700], line[256];
     int n;
-    if (!name_ok(package) || !state || !state[0]) return;
+    if (!name_ok(package) || !state || (strcmp(state, "start") && strcmp(state, "foreground") && strcmp(state, "background") && strcmp(state, "exit"))) return;
     snprintf(dir, sizeof(dir), "%s/state", PUSH_ROOT);
-    ensure_dirs(dir);
+    if (!dir_ok(dir)) return;
     snprintf(path, sizeof(path), "%s/%s", dir, package);
-    n = snprintf(line, sizeof(line), "state=%s\npid=%ld\nupdated=%ld\n", state, (long)getpid(), (long)time(NULL));
+    n = snprintf(line, sizeof(line), "state=%s\npid=%ld\nupdated=%lld\n", state, (long)getpid(), (long long)time(NULL));
     if (n > 0 && n < (int)sizeof(line)) write_atomic(path, line, (size_t)n);
 }
 
 void player_push_metadata(const char *package, const char *label, const char *icon, const char *invocation, bool notifications)
 {
-    char dir[600], path[700], body[2048], e_label[512], e_icon[1200], e_inv[300];
-    size_t n;
+    char dir[600], path[700];
+    char *e_label, *e_icon, *e_inv, *body;
+    size_t cap;
     int k;
     if (!name_ok(package)) return;
     snprintf(dir, sizeof(dir), "%s/apps", PUSH_ROOT);
-    ensure_dirs(dir);
-    snprintf(path, sizeof(path), "%s/%s.json", dir, package);
-    json_escape(e_label, sizeof(e_label), label);
-    json_escape(e_icon, sizeof(e_icon), icon);
-    json_escape(e_inv, sizeof(e_inv), invocation);
-    k = snprintf(body, sizeof(body),
-                 "{\"package\":\"%s\",\"label\":\"%s\",\"icon\":\"%s\",\"invocation\":\"%s\",\"notifications\":%s,\"pid\":%ld,\"updated\":%ld}\n",
-                 package, e_label, e_icon, e_inv, notifications ? "true" : "false", (long)getpid(), (long)time(NULL));
-    if (k <= 0 || k >= (int)sizeof(body)) return;
-    n = (size_t)k;
-    write_atomic(path, body, n);
+    if (!dir_ok(dir)) return;
+    e_label = json_escape_dup(label);
+    e_icon = json_escape_dup(icon);
+    e_inv = json_escape_dup(invocation);
+    if (!e_label || !e_icon || !e_inv) {
+        free(e_label);
+        free(e_icon);
+        free(e_inv);
+        return;
+    }
+    cap = strlen(e_label) + strlen(e_icon) + strlen(e_inv) + strlen(package) + 256;
+    body = (char *)malloc(cap);
+    if (body) {
+        k = snprintf(body, cap, "{\"package\":\"%s\",\"label\":\"%s\",\"icon\":\"%s\",\"invocation\":\"%s\",\"notifications\":%s,\"pid\":%ld,\"updated\":%lld}\n",
+                     package, e_label, e_icon, e_inv, notifications ? "true" : "false", (long)getpid(), (long long)time(NULL));
+        if (k > 0 && (size_t)k < cap) {
+            snprintf(path, sizeof(path), "%s/%s.json", dir, package);
+            write_atomic(path, body, (size_t)k);
+        }
+        free(body);
+    }
+    free(e_label);
+    free(e_icon);
+    free(e_inv);
+}
+
+static bool json_object_text(const char *s)
+{
+    const char *p = skip_ws(s);
+    if (!p || *p != '{') return false;
+    p = skip_value(p);
+    if (!p) return false;
+    return *skip_ws(p) == 0;
 }
 
 bool player_push_request(const char *package, const char *cert, const char *sender, int app_version, int target_sdk,
                          const char *info, const char *extras_json, bool delete, char *id_out, size_t id_cap)
 {
     static unsigned serial;
-    char id[128], dir[600], path[700], e_cert[256], e_sender[256], e_info[512];
-    char *body;
-    size_t cap, n;
+    char id[128], dir[600], path[700];
+    char *e_cert, *e_sender, *e_info, *body;
+    size_t cap;
     int k;
     bool ok;
-    if (!name_ok(package) || !id_out || id_cap == 0) return false;
-    snprintf(id, sizeof(id), "req-%ld-%ld-%u", (long)getpid(), (long)time(NULL), ++serial);
+    if (!name_ok(package) || !id_out || !id_cap) return false;
+    if (snprintf(id, sizeof(id), "req-%ld-%lld-%u", (long)getpid(), (long long)time(NULL), __sync_add_and_fetch(&serial, 1)) >= (int)sizeof(id)) return false;
     if (!name_ok(id)) return false;
-    snprintf(id_out, id_cap, "%s", id);
-    snprintf(dir, sizeof(dir), "%s/requests", PUSH_ROOT);
-    ensure_dirs(dir);
-    snprintf(path, sizeof(path), "%s/%s.json", dir, id);
-    json_escape(e_cert, sizeof(e_cert), cert);
-    json_escape(e_sender, sizeof(e_sender), sender);
-    json_escape(e_info, sizeof(e_info), info);
     if (!extras_json || !extras_json[0]) extras_json = "{}";
-    cap = strlen(extras_json) + 2048;
+    if (!json_object_text(extras_json)) return false;
+    snprintf(dir, sizeof(dir), "%s/requests", PUSH_ROOT);
+    if (!dir_ok(dir)) return false;
+    if (snprintf(id_out, id_cap, "%s", id) >= (int)id_cap) return false;
+    e_cert = json_escape_dup(cert);
+    e_sender = json_escape_dup(sender);
+    e_info = json_escape_dup(info);
+    if (!e_cert || !e_sender || !e_info) {
+        free(e_cert);
+        free(e_sender);
+        free(e_info);
+        return false;
+    }
+    cap = strlen(extras_json) + strlen(e_cert) + strlen(e_sender) + strlen(e_info) + strlen(package) + 512;
     body = (char *)malloc(cap);
-    if (!body) return false;
+    if (!body) {
+        free(e_cert);
+        free(e_sender);
+        free(e_info);
+        return false;
+    }
     k = snprintf(body, cap,
                  "{\"id\":\"%s\",\"package\":\"%s\",\"cert\":\"%s\",\"sender\":\"%s\",\"app_version\":%d,\"target_sdk\":%d,\"info\":\"%s\",\"extras\":%s,\"delete\":%s}\n",
                  id, package, e_cert, e_sender, app_version, target_sdk, e_info, extras_json, delete ? "true" : "false");
+    free(e_cert);
+    free(e_sender);
+    free(e_info);
     if (k <= 0 || (size_t)k >= cap) {
         free(body);
         return false;
     }
-    n = (size_t)k;
-    ok = write_atomic(path, body, n);
+    snprintf(path, sizeof(path), "%s/%s.json", dir, id);
+    ok = write_atomic(path, body, (size_t)k);
     free(body);
     return ok;
 }
@@ -416,6 +511,10 @@ bool player_push_response(const char *id, player_push_response_info *out)
     snprintf(path, sizeof(path), "%s/%s.json", dir, id);
     json = read_file(path, NULL);
     if (!json) return false;
+    if (!json_object_text(json) || !json_value(json, "ok")) {
+        free(json);
+        return false;
+    }
     snprintf(out->id, sizeof(out->id), "%s", id);
     json_string(json, "id", out->id, sizeof(out->id));
     json_string(json, "package", out->package, sizeof(out->package));
@@ -434,11 +533,12 @@ bool player_push_ack(const char *id, const char *package, const char *status)
 {
     char dir[600], path[700], body[700];
     int k;
-    if (!name_ok(id) || !name_ok(package) || !status || !status[0]) return false;
+    if (!name_ok(id) || !name_ok(package) || !status) return false;
+    if (strcmp(status, "delivered") && strcmp(status, "clicked") && strcmp(status, "dismissed")) return false;
     snprintf(dir, sizeof(dir), "%s/acks", PUSH_ROOT);
-    ensure_dirs(dir);
+    if (!dir_ok(dir)) return false;
     snprintf(path, sizeof(path), "%s/%s.json", dir, id);
-    k = snprintf(body, sizeof(body), "{\"id\":\"%s\",\"package\":\"%s\",\"status\":\"%s\",\"updated\":%ld}\n", id, package, status, (long)time(NULL));
+    k = snprintf(body, sizeof(body), "{\"id\":\"%s\",\"package\":\"%s\",\"status\":\"%s\",\"updated\":%lld}\n", id, package, status, (long long)time(NULL));
     if (k <= 0 || k >= (int)sizeof(body)) return false;
     return write_atomic(path, body, (size_t)k);
 }
@@ -454,16 +554,20 @@ void player_push_message_free(player_push_message *message)
 
 static bool message_parse(const char *json, const char *stem, player_push_message *m)
 {
+    char id[128];
     memset(m, 0, sizeof(*m));
-    snprintf(m->id, sizeof(m->id), "%s", stem);
-    json_string(json, "id", m->id, sizeof(m->id));
-    if (!name_ok(m->id)) return false;
+    if (!json_object_text(json)) return false;
+    snprintf(id, sizeof(id), "%s", stem);
+    if (json_value(json, "id") && !json_string(json, "id", id, sizeof(id))) return false;
+    if (strcmp(id, stem) || !name_ok(id)) return false;
+    snprintf(m->id, sizeof(m->id), "%s", id);
+    if (!json_string(json, "package", m->package, sizeof(m->package)) || !name_ok(m->package)) return false;
     json_string(json, "message_id", m->message_id, sizeof(m->message_id));
     json_string(json, "persistent_id", m->persistent_id, sizeof(m->persistent_id));
-    json_string(json, "package", m->package, sizeof(m->package));
     json_string(json, "from", m->from, sizeof(m->from));
     json_string(json, "category", m->category, sizeof(m->category));
     json_string(json, "token", m->token, sizeof(m->token));
+    json_string(json, "state", m->state, sizeof(m->state));
     m->payload = json_string_dup(json, "payload");
     m->raw_data_base64 = json_string_dup(json, "raw_data_base64");
     m->app_data = json_object_dup(json, "app_data");
@@ -472,6 +576,14 @@ static bool message_parse(const char *json, const char *stem, player_push_messag
     m->received = json_long(json, "received", 0);
     json_bool(json, "notification", &m->notification);
     return true;
+}
+
+static bool ack_exists(const char *id)
+{
+    char path[700];
+    struct stat st;
+    snprintf(path, sizeof(path), "%s/acks/%s.json", PUSH_ROOT, id);
+    return stat(path, &st) == 0;
 }
 
 int player_push_drain(const char *package, const char *state, player_push_message_fn callback, void *user)
@@ -496,7 +608,7 @@ int player_push_drain(const char *package, const char *state, player_push_messag
         if (len - 5 >= sizeof(stem)) continue;
         memcpy(stem, e->d_name, len - 5);
         stem[len - 5] = 0;
-        if (!name_ok(stem)) continue;
+        if (!name_ok(stem) || ack_exists(stem)) continue;
         snprintf(path, sizeof(path), "%s/%s", dir, e->d_name);
         json = read_file(path, NULL);
         if (!json) continue;
@@ -527,7 +639,9 @@ static char *b64_decode(const void *data, size_t len, size_t *out_len)
     const unsigned char *in = (const unsigned char *)data;
     char *out;
     size_t i, n = 0;
-    int val = 0, bits = 0;
+    unsigned int val = 0;
+    int bits = 0;
+    if (len > ((size_t)-1 - 4) / 3 * 4) return NULL;
     out = (char *)malloc(len * 3 / 4 + 4);
     if (!out) return NULL;
     for (i = 0; i < len; i++) {
@@ -539,7 +653,7 @@ static char *b64_decode(const void *data, size_t len, size_t *out_len)
             free(out);
             return NULL;
         }
-        val = (val << 6) | d;
+        val = (val << 6) | (unsigned)d;
         bits += 6;
         if (bits >= 8) {
             bits -= 8;
@@ -551,33 +665,52 @@ static char *b64_decode(const void *data, size_t len, size_t *out_len)
     return out;
 }
 
-bool player_push_click(const void *data, size_t len, char *package, size_t package_cap, char *id, size_t id_cap)
+bool player_push_click_parse(const void *data, size_t len, player_push_click *out)
 {
     const char *text = (const char *)data;
-    const char *start;
-    char *decoded = NULL;
-    char kind[32];
-    bool ok;
-    if (!data || !len || !package || !package_cap || !id || !id_cap) return false;
-    package[0] = 0;
-    id[0] = 0;
-    while (len && (*text == ' ' || *text == '\n' || *text == '\r' || *text == '\t')) {
-        text++;
-        len--;
-    }
-    if (!len) return false;
+    char *raw = NULL;
+    const char *json;
+    bool ok = false;
+    if (!data || !len || !out) return false;
+    memset(out, 0, sizeof(*out));
+    text = skip_ws(text);
+    if (!text || !*text) return false;
     if (*text == '{') {
-        start = text;
+        raw = (char *)malloc(len + 1);
+        if (!raw) return false;
+        memcpy(raw, data, len);
+        raw[len] = 0;
     } else {
-        decoded = b64_decode(data, len, NULL);
-        if (!decoded) return false;
-        start = decoded;
+        raw = b64_decode(data, len, NULL);
+        if (!raw) return false;
+        text = skip_ws(raw);
+        if (!text || *text != '{') goto done;
     }
-    if (!json_string(start, "kind", kind, sizeof(kind)) || strcmp(kind, "fcm")) {
-        free(decoded);
-        return false;
+    json = raw;
+    {
+        char kind[32];
+        if (!json_object_text(json)) goto done;
+        if (!json_string(json, "kind", kind, sizeof(kind)) || strcmp(kind, "fcm")) goto done;
+        if (!json_string(json, "package", out->package, sizeof(out->package)) || !name_ok(out->package)) goto done;
+        if (!json_string(json, "id", out->id, sizeof(out->id)) || !name_ok(out->id)) goto done;
+        if (json_value(json, "message_id") && !json_string(json, "message_id", out->message_id, sizeof(out->message_id))) goto done;
+        if (json_value(json, "persistent_id") && !json_string(json, "persistent_id", out->persistent_id, sizeof(out->persistent_id))) goto done;
+        if (json_value(json, "from") && !json_string(json, "from", out->from, sizeof(out->from))) goto done;
+        if (json_value(json, "category") && !json_string(json, "category", out->category, sizeof(out->category))) goto done;
+        out->received = json_long(json, "received", 0);
+        out->json = raw;
+        raw = NULL;
+        ok = true;
     }
-    ok = json_string(start, "package", package, package_cap) && json_string(start, "id", id, id_cap) && name_ok(package) && name_ok(id);
-    free(decoded);
+done:
+    free(raw);
+    if (!ok) memset(out, 0, sizeof(*out));
     return ok;
+}
+
+void player_push_click_free(player_push_click *click)
+{
+    if (!click) return;
+    free(click->json);
+    memset(click, 0, sizeof(*click));
 }

@@ -65,7 +65,7 @@ static void put(notice *n)
 static bool MEGLER_CB n_allowed(void *user)
 {
     (void)user;
-    return g_service >= 0;
+    return g_service > 0;
 }
 
 static void MEGLER_CB n_show(void *user, const megler_notification *s)
@@ -212,7 +212,7 @@ static void show_now(const notice *n)
     notification_message_destroy(&m);
 }
 
-bool player_notices_allowed(void) { return g_service >= 0; }
+bool player_notices_allowed(void) { return g_service > 0; }
 
 void player_notices_apply(void)
 {
@@ -295,10 +295,24 @@ bool player_notices_invoked(bps_event_t *ev)
     const char *type = inv ? navigator_invoke_invocation_get_type(inv) : NULL;
     char key[24];
     if (type && !strcmp(type, "application/vnd.megler.fcm")) {
-        char package[200], id[128];
-        if (player_push_click(data, n > 0 ? (size_t)n : 0, package, sizeof(package), id, sizeof(id))) {
-            player_push_ack(id, package, "clicked");
-            player_log("notifications: an FCM notification was pressed");
+        player_push_click click;
+        if (player_push_click_parse(data, n > 0 ? (size_t)n : 0, &click)) {
+            const char *mine = g_target;
+            if (!strncmp(mine, "megler.", 7) && strlen(mine) > 12 && !strcmp(mine + strlen(mine) - 5, ".open")) {
+                char own[200];
+                size_t len = strlen(mine) - 12;
+                if (len >= sizeof(own)) len = sizeof(own) - 1;
+                memcpy(own, mine + 7, len);
+                own[len] = 0;
+                if (strcmp(own, click.package)) {
+                    player_log("notifications: an FCM notification for another app was pressed");
+                    player_push_click_free(&click);
+                    return true;
+                }
+            }
+            if (player_push_ack(click.id, click.package, "clicked")) player_log("notifications: an FCM notification was pressed");
+            else player_log("notifications: an FCM notification's ack could not be written");
+            player_push_click_free(&click);
         } else {
             player_log("notifications: an FCM notification's click marker could not be read");
         }
