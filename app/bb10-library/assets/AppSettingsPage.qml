@@ -122,7 +122,7 @@ Page {
                 options: [
                     Option { text: megler.t("settings.asInMegler"); value: "megler"; selected: services.cur == "" },
                     Option { text: megler.t("settings.services.google"); value: "google"; selected: services.cur == "google" },
-                    Option { text: "microG"; value: "microg"; selected: services.cur == "microg" }
+                    Option { text: megler.t("settings.services.mgcagent.label"); value: "microg"; selected: services.cur == "microg" }
                 ]
                 onSelectedValueChanged: if (page.ready && selectedValue) page.pick("googleServices", selectedValue)
             }

@@ -90,6 +90,7 @@ public:
     Q_INVOKABLE void answerGooglePlay(bool wanted);
     Q_INVOKABLE void chooseGoogleServices(const QString &chosen, const QString &before);
     Q_INVOKABLE bool googleServicesInstalled() const;
+    Q_INVOKABLE bool mgcagentAvailable() const;
     /* Whether the phone has keys of its own (a Passport, a Classic, a Q10, a Q5). */
     Q_INVOKABLE bool phoneHasKeys() const;
 

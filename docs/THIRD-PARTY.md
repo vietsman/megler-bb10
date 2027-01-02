@@ -54,7 +54,7 @@ not cover them, and Megler runs without them.
 | `PrebuiltGmsCore.apk` | Google Play services 26.41.31 for armeabi-v7a | Google, its own terms | `38b3ae7392eef4d73507addf15fc9a0efe9893c03c000a0fff3ff441619d01f8` |
 | `Phonesky.apk` | Google Play Store 53.7.23 | Google, its own terms | `beb4a3b38332f920f8aeb6e85cf7487d9378d94c8b90591670cbfe4ecd4cf86b` |
 | `GoogleServicesFramework.apk` | Google Services Framework 9 | Google, its own terms | `df055d4dc6f3cddf2924b2334341c8f3c4807330c31c756659be4f1566e889e4` |
-| `MicroGGmsCore.apk` | microG's Google Play services 0.3.17.252432 | the microG project, Apache-2.0; source: https://github.com/microg/GmsCore/tree/v0.3.17.252432 | `e5e6cba078bdec812b5450599350e5c1a12c8b7438da5bf77123af170f8c1a35` |
+| `MicroGGmsCore.apk` | microG's Google Play services 0.3.17.252432, source for the metadata-only `MgcAgentGms.apk` (manifest and resources, no code; mgcagent serves GmsCore) | the microG project, Apache-2.0; source: https://github.com/microg/GmsCore/tree/v0.3.17.252432 | `e5e6cba078bdec812b5450599350e5c1a12c8b7438da5bf77123af170f8c1a35` |
 
 The Android root holds code compiled ahead of time from that version of Google Play services (`ready/`), which saves the phone some minutes
 of compiling.

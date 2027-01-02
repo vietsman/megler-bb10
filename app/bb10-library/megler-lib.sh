@@ -349,9 +349,10 @@ case $op in
     echo "done: android-root -"
     ;;
   bundled)
-    # What Megler brings, as the W10M package's bitgapps and platform-apps: microG's Google Play services and the Google
-    # Services Framework for the apps (services/), from this package (google/, tools/build-library-qnx.sh) or, for one made
-    # without them, bundled/; Android's own Settings (in this package) put in the library once.
+    # What Megler brings, as the W10M package's bitgapps and platform-apps: mgcagent's metadata-only GMS manifest (services/
+    # mgcagent-gms.apk; the shared mgcagent daemon serves GmsCore) and the Google Services Framework for the apps, from this
+    # package (google/, tools/build-library-qnx.sh) or, for one made without them, bundled/; Android's own Settings (in this
+    # package) put in the library once.
     # And the program that tells the apps' players of the phone's text messages and calls (bin/, app/bb10-phone).
     mkdir -p $M/services $M/bundled $M/bin
     if [ -f app/native/megler-phonewatch ] && [ "$(cat $M/bin/version.txt 2>/dev/null)" != "$(cat app/native/version.txt)" ]; then
@@ -369,7 +370,7 @@ case $op in
     for f in app/native/google/*.apk; do
       [ -f "$f" ] && [ -f $M/bundled/${f##*/} ] && rm -f $M/bundled/${f##*/}
     done
-    for pair in MicroGGmsCore.apk:microg.apk GoogleServicesFramework.apk:gsf.apk; do
+    for pair in MgcAgentGms.apk:mgcagent-gms.apk GoogleServicesFramework.apk:gsf.apk; do
       from=$(pwd)/app/native/google/${pair%%:*}
       [ -f "$from" ] || from=$M/bundled/${pair%%:*}
       to=$M/services/${pair##*:}
@@ -389,7 +390,7 @@ case $op in
       here=$(pwd)/app/native
       once $here/google/PrebuiltGmsCore.apk $APKS/com.google.android.gms.apk
       once $here/google/Phonesky.apk $APKS/com.android.vending.apk
-      once $here/google/MicroGGmsCore.apk $M/services/microg.apk
+      once $here/google/MgcAgentGms.apk $M/services/mgcagent-gms.apk
       once $here/google/GoogleServicesFramework.apk $M/services/gsf.apk
       once $here/platform-apps/AndroidSettings.apk $APKS/com.android.settings.apk
       cat app/native/version.txt > $M/services/once.txt

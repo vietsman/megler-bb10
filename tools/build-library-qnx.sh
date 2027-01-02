@@ -9,7 +9,8 @@
 #   MEGLER_BB10_NO_ROOT=1                 leaves the Android root out (a small BAR, for a phone that has it already)
 #   MEGLER_BB10_GOOGLE=<folder>           Google's APKs for armeabi-v7a, unchanged, as the packages of Megler for Windows 10 Mobile have them: PrebuiltGmsCore.apk (Google Play
 #                                         services), Phonesky.apk (Google Play Store), GoogleServicesFramework.apk, and MicroGGmsCore.apk (microG's Google Play services);
-#                                         build/google by default. Without that folder: a BAR without Google Play, 280 MB smaller
+#                                         build/google by default. Without that folder: a BAR without Google Play, 280 MB smaller. The library ships only
+#                                         a metadata-only GMS manifest APK (MgcAgentGms.apk) made from MicroGGmsCore.apk: mgcagent serves GmsCore.
 set -euo pipefail
 NDK="${BBNDK_ROOT:-C:/Users/User/bbndk-10.3.1}"
 export QNX_HOST="$NDK/host_10_3_1_12/win32/x86"
@@ -93,6 +94,9 @@ if [ -d "$GOOGLE" ]; then
 	for a in PrebuiltGmsCore Phonesky GoogleServicesFramework MicroGGmsCore; do cp "$GOOGLE/$a.apk" "$STAGE/google/"; done
 	# (Each the app its name says, and for this processor: Google Play services come in a variant for each.)
 	python "${MEGLER_W10M:-../megler-w10m}/tools/bitgapps-check.py" armeabi-v7a "$STAGE/google" || exit 1
+	# mgcagent serves GmsCore itself: the library carries only a metadata-only GMS manifest APK for package and component resolution.
+	rm -f "$STAGE/google/MicroGGmsCore.apk"
+	"${MEGLER_PYTHON:-python}" tools/gms-metadata-apk.py "$GOOGLE/MicroGGmsCore.apk" "$STAGE/google/MgcAgentGms.apk" || exit 1
 else
 	echo "(no $GOOGLE: the BAR goes without Google Play)"
 	NO_GOOGLE=1

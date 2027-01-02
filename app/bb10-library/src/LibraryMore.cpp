@@ -38,6 +38,9 @@ bool Library::googlePlayBundled() const { return !brought(GMS_APK).isEmpty() || 
 
 bool Library::googleServicesInstalled() const { return QFile::exists(sharedPath("apks/com.google.android.gms.apk")); }
 
+/* mgcagent serves GmsCore; the library carries its metadata-only GMS manifest APK (services/mgcagent-gms.apk). */
+bool Library::mgcagentAvailable() const { return QFile::exists(sharedPath("services/mgcagent-gms.apk")); }
+
 bool Library::phoneHasKeys() const { return bb::device::HardwareInfo().isPhysicalKeyboardDevice(); }
 
 /*

@@ -145,7 +145,7 @@ Page {
                 title: megler.t("settings.services")
                 options: [
                     Option { text: megler.t("settings.services.google"); description: megler.googleServicesInstalled() ? megler.t("settings.services.google.detail") : megler.googlePlayBundled() ? megler.t("googlePlay.install") : megler.t("settings.services.google.missing"); value: "google"; selected: services.cur != "microg" },
-                    Option { text: "microG"; description: megler.t("settings.services.microg.detail"); value: "microg"; selected: services.cur == "microg" }
+                    Option { text: megler.t("settings.services.mgcagent.label"); description: megler.mgcagentAvailable() ? megler.t("settings.services.mgcagent.detail") : megler.t("settings.services.mgcagent.missing"); value: "microg"; selected: services.cur == "microg" }
                 ]
                 onSelectedValueChanged: if (page.ready && selectedValue) megler.chooseGoogleServices(selectedValue, services.cur)
             }
