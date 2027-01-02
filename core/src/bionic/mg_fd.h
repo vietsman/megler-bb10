@@ -221,17 +221,26 @@ void mg_fs_mount_host_file(const char *guest_path, const char *host_file);
  * Android root's etc/fonts.xml, which is read and not changed; `made` is where the list the app reads is written: the
  * root's, with a family for each of `fonts` whose file is there before its end, in their order, as
  *     <family lang="zh-Hans"><font weight="400" style="normal" index="1">host/0.ttc</font></family>
+ * A font with a `family` is of a family Android can ask for by name instead: one <family name="slate-pro"> of its faces,
+ * each with its weight and style, and an <alias> for the family's own `name` where that differs ("Slate Pro"). The root's
+ * generic families are the host's where it gives them: sans-serif the host's slate-pro, sans-serif-condensed its
+ * slate-pro-condensed, serif its georgia, monospace and serif-monospace its dejavu-sans-mono, cursive its comic-sans-ms
+ * (and the root's aliases of families the host has, or of names it has no font of, are left out; fantasy is impact).
  * It is mounted as <guest_root>/etc/fonts.xml and each font's file as <guest_root>/fonts/host/<n>.<ttf|ttc|otf|otc>
  * (mg_fs_mount_host_file), where n counts the fonts used; and the first font of Chinese, Japanese and Korean each under
  * Android's own name of its font for that language as well (<guest_root>/fonts/NotoSansSC-Regular.otf, DroidSansFallback.ttf
  * and the rest: mg_libc_io.c, k_android_font_names), unless the root has that file. Returns how many were used -- 0 with nothing mounted as the
- * list where there is no list to add to, no font's file is there, or `made` cannot be written -- and, in `said`, their
- * langs for the log. `made` is written only when it does not hold that list already.
+ * list where there is no list to add to, no font's file is there, or `made` cannot be written -- and, in `said`, the
+ * langs of the fallback fonts for the log. `made` is written only when it does not hold that list already.
  */
 typedef struct mg_fs_font {
     const char *path;                  /* the host's file */
     int index;                         /* the face in a collection */
-    const char *langs;                 /* fonts.xml's lang: letters, digits, '-', and spaces between tags */
+    const char *langs;                 /* fonts.xml's lang: letters, digits, '-', and spaces between tags; NULL for a font only of a named family */
+    const char *family;                /* fonts.xml's name of its family: letters, digits, '-' (a named family); NULL for a fallback only */
+    const char *name;                  /* the family's own name ("Slate Pro"), which is an alias of `family` when it differs; NULL for none */
+    int weight;                        /* 100 to 900; 0 is 400 */
+    int italic;                        /* 1 for the italic face of its family */
 } mg_fs_font;
 int mg_fs_host_fonts(const char *guest_root, const char *list, const char *made, const mg_fs_font *fonts, int count, char *said, size_t said_size);
 /*

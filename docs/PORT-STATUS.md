@@ -2335,3 +2335,38 @@ to the five app dirs on 976e (TextNow's is gone from the phone) and the 14 on c1
 - Fix: the overlay's getExtras() now makes and keeps the Bundle where there is none, and hasExtras() says whether there is one, as Android's do.
   Framework rebuilt (megler-framework.dex 8,500,476 bytes, classes2 5,046,460; finals 0/0, supertypes 0 of 2910). For 976e to get it, its root
   needs this framework (the next release's root; the 0.1.0.88 dex dropped on 0.1.0.85's root broke WebView startup for BLAC-13).
+
+## The phone's fonts for Android apps, and BB10's own defaults (2027-01-01; built, not yet on a phone)
+
+- Every font of BB10's repository (/usr/fonts/font_repository/monotype and dejavu: 106 TTFs, the emoji font left out -- Android's own
+  NotoColorEmoji or the phone's where the root has none, as before) is now a named family of Android's font list for every app:
+  app/bb10/gfx.c k_bb10 has 45 families -- slate-pro, slate-pro-condensed, georgia, arial, arialhebrew, times-new-roman, courier-new,
+  verdana, tahoma, trebuchet-ms, comic-sans-ms, impact, browallia-new, andale-mono, symbol, webdings, wingdings, wingdings-2/3, mt-extra,
+  mangal, dejavu-sans, dejavu-sans-condensed, dejavu-sans-mono, dejavu-serif, dejavu-serif-condensed, univers-next-arabic, akhbar-mt-ots,
+  tahomathai, malgun-gothic, heiseikakugoth-jis0213c, heiseimincho-jis0213, monotype-hei-gb18030, mhei-hk, msung-cp950, pictographs-mt and
+  the Indic OTS fonts. A family's name is the slug of the font's own family name; its own name is an alias where it differs ("Slate Pro",
+  "Times New Roman", ...), plus slate -> slate-pro, times -> times-new-roman, courier -> courier-new.
+- No font file is copied. player_gfx_host_fonts() hands the shell the phone's files; mg_fs_host_fonts() (bionic/mg_libc_io.c) mounts each
+  read-only at /system/fonts/host/<n>.ttf and writes the app's own /system/etc/fonts.xml (fonts/<pkg>.xml in Megler's data) as before. The
+  root's etc/fonts.xml and fonts/ stay stock; a file that is both of a named family and of the fallback list is mounted once.
+- The root's generic families are BB10's fontconfig's (/etc/fontconfig/local.conf): sans-serif -> Slate Pro, sans-serif-condensed -> Slate
+  Pro Condensed, serif -> Georgia, monospace and serif-monospace -> DejaVu Sans Mono, cursive -> Comic Sans MS, fantasy -> Impact. The
+  root's aliases of names the host has a font of (arial, tahoma, verdana, times, times new roman, georgia, courier, courier new) and of
+  names BB10 has no font of (palatino, baskerville, goudy, ITC Stone Serif, monaco) are left out; a family neither has is the default,
+  Slate Pro (BB10's 49-sansserif rule). Android's own fonts stay available by name: roboto, roboto-condensed, noto-serif,
+  droid-sans-mono, sans-serif-smallcaps, casual.
+- The framework's own text (TextView, Typeface.DEFAULT / SANS_SERIF / SERIF / MONOSPACE, Typeface.create(name), android:fontFamily)
+  resolves the same names in app/bb10/gfx.c typeface_make: BB10's families by their slug (k_bb10), the generic families as above, the
+  root's by name; Typeface.named() (core/framework/src/android/graphics/Typeface.java) passes any family name to the shell instead of
+  a whitelist (sans-serif / serif / monospace still return DEFAULT / SERIF / MONOSPACE). Weights and slants come from the real files
+  (Slate Pro Light 300, Regular 400, Medium 500, Bold 700, with italics; Georgia, DejaVu, Arial, Times ... likewise); bold or italic is
+  made only where a family has no such file (Impact, Comic Sans MS italic, Symbol, the OTS fonts ...).
+- Host font entries carry family, name, weight and italic (megler_host_font in core/include/megler.h; mg_fs_font in bionic/mg_fd.h); the
+  64-font cap is 256 (core/src/run/mg_run.c, core/src/drivers/mg_java.c) and player.c's array is 256. The fallback families written
+  for k_own's 19 files are as they were. mg_tests.c: test_host_fonts and test_host_font_names as before, new test_host_font_families
+  (named families, generic replacement, aliases dropped/changed, a file of both lists mounted once).
+- Built on the Mac: player 540 files, 0 errors, LINK_OK, 39,582,624 bytes (stripped 8,660,196, sha256 0290ff727bc4dc13...); framework
+  dex 8,506,544 bytes + classes2 5,075,600 (7899 classes; JDK 8, sdk29). Not yet on a phone: what still needs seeing is a WebView page
+  with no font-family and with named families (slate-pro, roboto, georgia, arial, "Times New Roman"), framework TextViews with no
+  typeface and android:fontFamily, bold/italic/light/medium faces, CJK/Arabic/emoji fallback, layouts against Slate Pro's vertical
+  metrics, and the mount_host_fonts log line.

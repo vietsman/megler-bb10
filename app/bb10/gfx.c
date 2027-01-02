@@ -3,9 +3,12 @@
  * shapes, paths, clips, bitmaps and image files, drawn into the bitmaps' own memory -- and text here, with FreeType
  * (BB10's libfreetype), in its place, as the contract's TEXT and TYPEFACES say:
  *
- *   - Faces: Android's own, out of the Android root's fonts/ (Roboto at its weights, Roboto Condensed, Noto Serif, Droid
- *     Sans Mono), by family, weight and slant; an app's font file from its bytes. A weight or a slant the files lack is
- *     made: bold by stroking the outline, italic by the contract's skew.
+ *   - Faces: BB10's own, out of the phone's /usr/fonts/font_repository (k_bb10: Slate Pro and its condensed faces, Georgia,
+ *     DejaVu Sans Mono, Arial, Times New Roman and the rest, by family, weight and slant), Android's own out of the root's
+ *     fonts/ by their names (roboto, roboto-condensed, noto-serif, droid-sans-mono), and an app's font file from its bytes.
+ *     The generic families are BB10's fontconfig's (sans-serif Slate Pro, serif Georgia, monospace DejaVu Sans Mono, fantasy
+ *     Impact, cursive Comic Sans MS); a family it has no font of is Slate Pro. A weight or a slant the files lack is made:
+ *     bold by stroking the outline, italic by the contract's skew.
  *   - Characters a face lacks: the phone's own fonts (/usr/fonts/font_repository: DejaVu, Chinese, Japanese, Korean,
  *     Arabic, Thai, Hebrew, India's writing), by the writing they are for.
  *   - A run is drawn as its glyphs' outlines, one path through the stand-in's draw_path: the matrix, the clip, the blend,
@@ -127,51 +130,272 @@ static face *root_face(const char *file)
     return opened[i].f;
 }
 
-/* Android's sans-serif, serif, monospace and condensed by the files the root has, at the nearest weight. */
+/* ------------------------------------------------------------------------------------------- the phone's own fonts */
+
+#define FONTS "/usr/fonts/font_repository/"
+
+/*
+ * The phone's fonts as BB10's own font list names them (/etc/fontconfig/local.conf): the family's name in fonts.xml, the family's own name
+ * (the alias a page asks for it by), its file under FONTS, weight and slant. Every font of the phone's repository (monotype, dejavu), but the
+ * emoji's (Android's own, or the phone's where the root has none: emoji_face). Condensed faces are families of their own.
+ */
+typedef struct bb10_font { const char *family, *name, *file; int weight; bool italic; } bb10_font;
+static const bb10_font k_bb10[] = {
+    { "akhbar-mt-ots", "Akhbar MT OTS", "monotype/AkhbarOTS.ttf", 400, false },
+    { "akhbar-mt-ots", "Akhbar MT OTS", "monotype/AkhbarOTS-Bold.ttf", 700, false },
+    { "andale-mono", "Andale Mono", "monotype/andalemo.ttf", 400, false },
+    { "arial", "Arial", "monotype/arial.ttf", 400, false },
+    { "arial", "Arial", "monotype/ariali.ttf", 400, true },
+    { "arial", "Arial", "monotype/arialbd.ttf", 700, false },
+    { "arial", "Arial", "monotype/arialbi.ttf", 700, true },
+    { "arial", "Arial", "monotype/ariblk.ttf", 900, false },
+    { "arialhebrew", "ArialHebrew", "monotype/arialhebrew.ttf", 400, false },
+    { "arialhebrew", "ArialHebrew", "monotype/arialhebrewi.ttf", 400, true },
+    { "arialhebrew", "ArialHebrew", "monotype/arialhebrewbd.ttf", 700, false },
+    { "arialhebrew", "ArialHebrew", "monotype/arialhebrewbi.ttf", 700, true },
+    { "bengali-ots", "Bengali OTS", "monotype/BengaliOTS.ttf", 400, false },
+    { "browallia-new", "Browallia New", "monotype/browa.ttf", 400, false },
+    { "browallia-new", "Browallia New", "monotype/browai.ttf", 400, true },
+    { "browallia-new", "Browallia New", "monotype/browab.ttf", 700, false },
+    { "browallia-new", "Browallia New", "monotype/browaz.ttf", 700, true },
+    { "comic-sans-ms", "Comic Sans MS", "monotype/comic.ttf", 400, false },
+    { "comic-sans-ms", "Comic Sans MS", "monotype/comicbd.ttf", 700, false },
+    { "courier-new", "Courier New", "monotype/cour.ttf", 400, false },
+    { "courier-new", "Courier New", "monotype/couri.ttf", 400, true },
+    { "courier-new", "Courier New", "monotype/courbd.ttf", 700, false },
+    { "courier-new", "Courier New", "monotype/courbi.ttf", 700, true },
+    { "dejavu-sans", "DejaVu Sans", "dejavu/DejaVuSans-ExtraLight.ttf", 200, false },
+    { "dejavu-sans", "DejaVu Sans", "dejavu/DejaVuSans.ttf", 400, false },
+    { "dejavu-sans", "DejaVu Sans", "dejavu/DejaVuSans-Oblique.ttf", 400, true },
+    { "dejavu-sans", "DejaVu Sans", "dejavu/DejaVuSans-Bold.ttf", 700, false },
+    { "dejavu-sans", "DejaVu Sans", "dejavu/DejaVuSans-BoldOblique.ttf", 700, true },
+    { "dejavu-sans-condensed", "DejaVu Sans Condensed", "dejavu/DejaVuSansCondensed.ttf", 400, false },
+    { "dejavu-sans-condensed", "DejaVu Sans Condensed", "dejavu/DejaVuSansCondensed-Oblique.ttf", 400, true },
+    { "dejavu-sans-condensed", "DejaVu Sans Condensed", "dejavu/DejaVuSansCondensed-Bold.ttf", 700, false },
+    { "dejavu-sans-condensed", "DejaVu Sans Condensed", "dejavu/DejaVuSansCondensed-BoldOblique.ttf", 700, true },
+    { "dejavu-sans-mono", "DejaVu Sans Mono", "dejavu/DejaVuSansMono.ttf", 400, false },
+    { "dejavu-sans-mono", "DejaVu Sans Mono", "dejavu/DejaVuSansMono-Oblique.ttf", 400, true },
+    { "dejavu-sans-mono", "DejaVu Sans Mono", "dejavu/DejaVuSansMono-Bold.ttf", 700, false },
+    { "dejavu-sans-mono", "DejaVu Sans Mono", "dejavu/DejaVuSansMono-BoldOblique.ttf", 700, true },
+    { "dejavu-serif", "DejaVu Serif", "dejavu/DejaVuSerif.ttf", 400, false },
+    { "dejavu-serif", "DejaVu Serif", "dejavu/DejaVuSerif-Italic.ttf", 400, true },
+    { "dejavu-serif", "DejaVu Serif", "dejavu/DejaVuSerif-Bold.ttf", 700, false },
+    { "dejavu-serif", "DejaVu Serif", "dejavu/DejaVuSerif-BoldItalic.ttf", 700, true },
+    { "dejavu-serif-condensed", "DejaVu Serif Condensed", "dejavu/DejaVuSerifCondensed.ttf", 400, false },
+    { "dejavu-serif-condensed", "DejaVu Serif Condensed", "dejavu/DejaVuSerifCondensed-Italic.ttf", 400, true },
+    { "dejavu-serif-condensed", "DejaVu Serif Condensed", "dejavu/DejaVuSerifCondensed-Bold.ttf", 700, false },
+    { "dejavu-serif-condensed", "DejaVu Serif Condensed", "dejavu/DejaVuSerifCondensed-BoldItalic.ttf", 700, true },
+    { "devanagari-ots", "Devanagari OTS", "monotype/DevanagariOTS.ttf", 400, false },
+    { "georgia", "Georgia", "monotype/georgia.ttf", 400, false },
+    { "georgia", "Georgia", "monotype/georgiai.ttf", 400, true },
+    { "georgia", "Georgia", "monotype/georgiab.ttf", 700, false },
+    { "georgia", "Georgia", "monotype/georgiaz.ttf", 700, true },
+    { "gujarati-ots", "Gujarati OTS", "monotype/GujaratiOTS.ttf", 400, false },
+    { "gurmukhi-ots", "Gurmukhi OTS", "monotype/Gurmukhi.ttf", 400, false },
+    { "heiseikakugoth-jis0213c", "HeiseiKakuGoth_JIS0213C", "monotype/HeiseiKakuGothW5_213_C.ttf", 400, false },
+    { "heiseikakugoth-jis0213c", "HeiseiKakuGoth_JIS0213C", "monotype/HeiseiKakuGoth_JIS0213-B_C.ttf", 700, false },
+    { "heiseimincho-jis0213", "HeiseiMincho_JIS0213", "monotype/HeiseiMinchoW3_JIS0213_C.ttf", 400, false },
+    { "impact", "Impact", "monotype/impact.ttf", 400, false },
+    { "kannada-ots", "Kannada OTS", "monotype/KannadaOTS.ttf", 400, false },
+    { "malayalam-ots", "Malayalam OTS", "monotype/MalayalamOTS.ttf", 400, false },
+    { "malgun-gothic", "Malgun Gothic", "monotype/malgun.ttf", 400, false },
+    { "malgun-gothic", "Malgun Gothic", "monotype/malgunbd.ttf", 700, false },
+    { "mangal", "Mangal", "monotype/mangal.ttf", 400, false },
+    { "mangal", "Mangal", "monotype/mangalb.ttf", 700, false },
+    { "mhei-hk", "MHei HK", "monotype/MHeiHK.ttf", 500, false },
+    { "mhei-hk", "MHei HK", "monotype/MHeiHKBd.ttf", 700, false },
+    { "monotype-hei-gb18030", "Monotype Hei GB18030", "monotype/MHeiM.GB18030_200910.ttf", 500, false },
+    { "monotype-hei-gb18030", "Monotype Hei GB18030", "monotype/MHeiB.GB18030_200910.ttf", 700, false },
+    { "msung-cp950", "MSung CP950", "monotype/MSungM.cp950.v311.1.ttf", 500, false },
+    { "mt-extra", "MT Extra", "monotype/MTEXTRA.TTF", 400, false },
+    { "pictographs-mt", "Pictographs MT", "monotype/PictographsMT.ttf", 400, false },
+    { "sinhala-ots", "Sinhala OTS", "monotype/SinhalaOTS.TTF", 400, false },
+    { "slate-pro", "Slate Pro", "monotype/SlatePro-Light.ttf", 300, false },
+    { "slate-pro", "Slate Pro", "monotype/SlatePro-LightItalic.ttf", 300, true },
+    { "slate-pro", "Slate Pro", "monotype/SlatePro.ttf", 400, false },
+    { "slate-pro", "Slate Pro", "monotype/SlatePro-Italic.ttf", 400, true },
+    { "slate-pro", "Slate Pro", "monotype/SlatePro-Medium.ttf", 500, false },
+    { "slate-pro", "Slate Pro", "monotype/SlatePro-MediumItalic.ttf", 500, true },
+    { "slate-pro", "Slate Pro", "monotype/SlatePro-Bold.ttf", 700, false },
+    { "slate-pro", "Slate Pro", "monotype/SlatePro-BoldItalic.ttf", 700, true },
+    { "slate-pro-condensed", "Slate Pro Condensed", "monotype/SlatePro-Condensed.ttf", 400, false },
+    { "slate-pro-condensed", "Slate Pro Condensed", "monotype/SlatePro-MediumCondensed.ttf", 500, false },
+    { "slate-pro-condensed", "Slate Pro Condensed", "monotype/SlatePro-BoldCondensed.ttf", 700, false },
+    { "symbol", "Symbol", "monotype/symbol.ttf", 400, false },
+    { "tahoma", "Tahoma", "monotype/tahoma.ttf", 400, false },
+    { "tahoma", "Tahoma", "monotype/tahomabd.ttf", 700, false },
+    { "tahomathai", "TahomaThai", "monotype/TahomaThai.ttf", 400, false },
+    { "tahomathai", "TahomaThai", "monotype/TahomaThaiBold.ttf", 700, false },
+    { "tamil-ots", "Tamil OTS", "monotype/TamilOTS.ttf", 400, false },
+    { "telugu-ots", "Telugu OTS", "monotype/TeluguOTS.ttf", 400, false },
+    { "times-new-roman", "Times New Roman", "monotype/times.ttf", 400, false },
+    { "times-new-roman", "Times New Roman", "monotype/timesi.ttf", 400, true },
+    { "times-new-roman", "Times New Roman", "monotype/timesbd.ttf", 700, false },
+    { "times-new-roman", "Times New Roman", "monotype/timesbi.ttf", 700, true },
+    { "trebuchet-ms", "Trebuchet MS", "monotype/trebuc.ttf", 400, false },
+    { "trebuchet-ms", "Trebuchet MS", "monotype/trebucit.ttf", 400, true },
+    { "trebuchet-ms", "Trebuchet MS", "monotype/trebucbd.ttf", 700, false },
+    { "trebuchet-ms", "Trebuchet MS", "monotype/trebucbi.ttf", 700, true },
+    { "univers-next-arabic", "Univers Next Arabic", "monotype/UniversNextArabic-Light.ttf", 300, false },
+    { "univers-next-arabic", "Univers Next Arabic", "monotype/UniversNextArabic-Regular.ttf", 400, false },
+    { "univers-next-arabic", "Univers Next Arabic", "monotype/UniversNextArabic-Bold.ttf", 700, false },
+    { "verdana", "Verdana", "monotype/verdana.ttf", 400, false },
+    { "verdana", "Verdana", "monotype/verdanai.ttf", 400, true },
+    { "verdana", "Verdana", "monotype/verdanab.ttf", 700, false },
+    { "verdana", "Verdana", "monotype/verdanaz.ttf", 700, true },
+    { "webdings", "Webdings", "monotype/webdings.ttf", 400, false },
+    { "wingdings", "Wingdings", "monotype/wingding.ttf", 400, false },
+    { "wingdings-2", "Wingdings 2", "monotype/WINGDNG2.ttf", 400, false },
+    { "wingdings-3", "Wingdings 3", "monotype/WINGDNG3.ttf", 400, false },
+};
+enum { BB10 = (int)(sizeof(k_bb10) / sizeof(k_bb10[0])) };
+
+/* A file of the phone's fonts: NULL when it is not there. Each file opened once. */
+static face *phone_face(const char *file)
+{
+    static struct { char name[48]; face *f; bool tried; } opened[128];
+    char path[256];
+    int i;
+    for (i = 0; i < 128 && opened[i].name[0]; i++)
+        if (!strcmp(opened[i].name, file)) return opened[i].f;
+    if (i == 128) return NULL;
+    snprintf(opened[i].name, sizeof(opened[i].name), "%s", file);
+    snprintf(path, sizeof(path), FONTS "%s", file);
+    opened[i].f = face_open(path, NULL, 0);
+    if (!opened[i].f) player_log("gfx: no font %s", path);
+    return opened[i].f;
+}
+
+/* A family name made a slug: lower case, letters and digits kept, a run of anything else one '-'. */
+static void family_slug(const char *name, char *out, size_t cap)
+{
+    size_t n = 0;
+    bool dash = false;
+    for (; name && *name && n + 1 < cap; name++) {
+        char c = *name;
+        if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+            out[n++] = c;
+            dash = false;
+        } else if (n && !dash) {
+            out[n++] = '-';
+            dash = true;
+        }
+    }
+    while (n && out[n - 1] == '-') n--;
+    out[n] = 0;
+}
+
+/* The generic names and aliases BB10's fontconfig gives (local.conf: sans-serif Slate Pro, serif Georgia, monospace DejaVu Sans Mono,
+ * fantasy Impact, cursive Comic Sans MS), and Android's generic families the same way; the root's own families keep their names. */
+static const char *family_bb10(const char *slug)
+{
+    static const struct { const char *from, *to; } aliases[] = {
+        { "sans-serif", "slate-pro" }, { "sans-serif-thin", "slate-pro" }, { "sans-serif-light", "slate-pro" }, { "sans-serif-medium", "slate-pro" },
+        { "sans-serif-black", "slate-pro" }, { "sans-serif-condensed", "slate-pro-condensed" }, { "sans-serif-condensed-light", "slate-pro-condensed" },
+        { "sans-serif-condensed-medium", "slate-pro-condensed" }, { "serif", "georgia" }, { "monospace", "dejavu-sans-mono" },
+        { "serif-monospace", "dejavu-sans-mono" }, { "sans-serif-monospace", "dejavu-sans-mono" }, { "fantasy", "impact" }, { "cursive", "comic-sans-ms" },
+        { "slate", "slate-pro" }, { "times", "times-new-roman" }, { "courier", "courier-new" },
+    };
+    int i;
+    for (i = 0; i < (int)(sizeof(aliases) / sizeof(aliases[0])); i++)
+        if (!strcmp(slug, aliases[i].from)) return aliases[i].to;
+    return slug;
+}
+
+/* The face of a family of BB10's at the nearest weight and slant; fake_bold/fake_italic what its files lack. NULL when no such family. */
+static face *bb10_face(const char *slug, int weight, bool italic, bool *fake_bold, bool *fake_italic)
+{
+    int i, best = -1, best_w = 0;
+    bool any_italic = false;
+    for (i = 0; i < BB10; i++)
+        if (!strcmp(k_bb10[i].family, slug) && k_bb10[i].italic) any_italic = true;
+    for (i = 0; i < BB10; i++) {
+        if (strcmp(k_bb10[i].family, slug)) continue;
+        if (any_italic && k_bb10[i].italic != italic) continue;
+        if (best < 0 || abs(k_bb10[i].weight - weight) < abs(best_w - weight)) {
+            best = i;
+            best_w = k_bb10[i].weight;
+        }
+    }
+    if (best < 0) return NULL;
+    *fake_bold = weight >= 600 && k_bb10[best].weight < 600;
+    *fake_italic = italic && !k_bb10[best].italic;
+    return phone_face(k_bb10[best].file);
+}
+
+/* A family's typeface: BB10's own fonts by name (its fontconfig's choices for the generic families; Slate Pro when none is asked for),
+ * Android's own by name (roboto, roboto-condensed, noto-serif, droid-sans-mono), at the nearest weight and slant its files have. */
 static typeface *typeface_make(const char *family, int generic, int weight, bool italic)
 {
     static const struct { int weight; const char *name; } roboto[] = {
         { 100, "Thin" }, { 300, "Light" }, { 400, "Regular" }, { 500, "Medium" }, { 700, "Bold" }, { 900, "Black" },
     };
     typeface *t = (typeface *)calloc(1, sizeof(*t));
-    char file[64];
-    bool condensed = family && strstr(family, "condensed") != NULL;
+    char file[64], slug[48];
+    const char *res;
+    bool fake_bold = false, fake_italic = false;
+    int i;
     t->generic = generic;
     t->weight = weight;
     t->italic = italic;
-    snprintf(t->family, sizeof(t->family), "%s", family ? family : "sans-serif");
-    if (generic == 2 || (family && strstr(family, "mono"))) {
-        t->main = root_face("DroidSansMono.ttf");
-        t->fake_bold = weight >= 600;
-        t->fake_italic = italic;
-    } else if (generic == 1 || (family && strstr(family, "serif") && !strstr(family, "sans"))) {
-        snprintf(file, sizeof(file), "NotoSerif-%s.ttf", weight >= 600 ? (italic ? "BoldItalic" : "Bold") : (italic ? "Italic" : "Regular"));
-        t->main = root_face(file);
-    } else {
-        int i, best = 2;
-        for (i = 0; i < 6; i++)
-            if (abs(roboto[i].weight - weight) < abs(roboto[best].weight - weight)) best = i;
-        if (condensed) {
+    family_slug(family && family[0] ? family : "sans-serif", slug, sizeof(slug));
+    if (!slug[0]) snprintf(slug, sizeof(slug), "sans-serif");
+    res = family_bb10(slug);
+    snprintf(t->family, sizeof(t->family), "%s", res);
+    t->main = bb10_face(res, weight, italic, &fake_bold, &fake_italic);
+    if (!t->main) {
+        if (!strcmp(res, "roboto")) {
+            int best = 2;
+            for (i = 0; i < 6; i++)
+                if (abs(roboto[i].weight - weight) < abs(roboto[best].weight - weight)) best = i;
+            if (italic) snprintf(file, sizeof(file), "Roboto-%sItalic.ttf", best == 2 ? "" : roboto[best].name);
+            else snprintf(file, sizeof(file), "Roboto-%s.ttf", roboto[best].name);
+            t->main = root_face(file);
+            if (t->main) {
+                fake_bold = weight >= 600 && roboto[best].weight < 600;
+                fake_italic = italic && !strstr(file, "Italic");
+            }
+        } else if (!strcmp(res, "roboto-condensed")) {
             /* (Roboto Condensed has Light, Regular, Medium and Bold.) */
             const char *w = weight >= 650 ? "Bold" : weight >= 450 ? "Medium" : weight <= 350 ? "Light" : "Regular";
             if (italic) snprintf(file, sizeof(file), "RobotoCondensed-%sItalic.ttf", !strcmp(w, "Regular") ? "" : w);
             else snprintf(file, sizeof(file), "RobotoCondensed-%s.ttf", w);
-        } else if (italic) {
-            snprintf(file, sizeof(file), "Roboto-%sItalic.ttf", best == 2 ? "" : roboto[best].name);
-        } else {
-            snprintf(file, sizeof(file), "Roboto-%s.ttf", roboto[best].name);
+            t->main = root_face(file);
+            if (t->main) fake_italic = italic && !strstr(file, "Italic");
+        } else if (!strcmp(res, "noto-serif")) {
+            snprintf(file, sizeof(file), "NotoSerif-%s.ttf", weight >= 600 ? (italic ? "BoldItalic" : "Bold") : (italic ? "Italic" : "Regular"));
+            t->main = root_face(file);
+        } else if (!strcmp(res, "droid-sans-mono")) {
+            t->main = root_face("DroidSansMono.ttf");
+            if (t->main) {
+                fake_bold = weight >= 600;
+                fake_italic = italic;
+            }
+        } else if (!strcmp(res, "sans-serif-smallcaps")) {
+            t->main = root_face("CarroisGothicSC-Regular.ttf");
+            if (t->main) {
+                fake_bold = weight >= 600;
+                fake_italic = italic;
+            }
+        } else if (!strcmp(res, "casual")) {
+            t->main = root_face("ComingSoon.ttf");
+            if (t->main) {
+                fake_bold = weight >= 600;
+                fake_italic = italic;
+            }
         }
-        t->main = root_face(file);
     }
     if (!t->main) {
         t->main = root_face("Roboto-Regular.ttf");
-        t->fake_bold = weight >= 600;
-        t->fake_italic = italic;
+        fake_bold = weight >= 600;
+        fake_italic = italic;
+        snprintf(t->family, sizeof(t->family), "%s", "roboto");
     }
+    t->fake_bold = fake_bold;
+    t->fake_italic = fake_italic;
     return t;
 }
-
-/* ------------------------------------------------------------------------------------------- the phone's own fonts */
 
 /*
  * The phone's fonts by the writing they are for, in the order they are asked for a character Android's face lacks: each file once, opened as
@@ -180,7 +404,6 @@ static typeface *typeface_make(const char *family, int generic, int weight, bool
  * `langs`: as Android's fonts.xml says it, for what draws its own text by that list -- a WebView's Chromium, Flutter
  * (megler_run_config.host_fonts): the order there is this one too.
  */
-#define FONTS "/usr/fonts/font_repository/"
 typedef struct own_font { const char *langs, *file; uint32_t from[4], to[4]; } own_font;
 static const own_font k_own[] = {
     { "und-Arab", "monotype/UniversNextArabic-Regular.ttf", { 0x0600, 0x0750, 0xFB50, 0xFE70 }, { 0x06FF, 0x08FF, 0xFDFF, 0xFEFC } },
@@ -232,41 +455,53 @@ static face *fallback_for(uint32_t cp, FT_UInt *glyph)
     return NULL;
 }
 
-/* The phone's fonts for Android's list of them: those that are there. How many. (Its emoji where the root has none of Android's.) */
+/*
+ * The phone's fonts for Android's list of them: each named family of BB10's (k_bb10), each fallback font of k_own's, and the phone's
+ * emoji where the root has none of Android's. Those that are there. How many. (Asked of each file, not read: a font is opened only when
+ * an app draws with it.)
+ */
 int player_gfx_host_fonts(megler_host_font *out, int cap)
 {
-    static char paths[OWN][96], emoji[1200];
-    static const char *const folders[] = { "monotype", "dejavu" };
-    bool there[OWN];
-    int i, k, n = 0;
-    /* (Their folders read: a question about each took 1.5 ms, all of them 30, at every app's start.) */
-    memset(there, 0, sizeof(there));
-    for (k = 0; k < (int)(sizeof(folders) / sizeof(folders[0])); k++) {
-        const size_t len = strlen(folders[k]);
-        char folder[96];
-        struct dirent *e;
-        DIR *d;
-        snprintf(folder, sizeof(folder), FONTS "%s", folders[k]);
-        d = opendir(folder);
-        while (d && (e = readdir(d)) != NULL)
-            for (i = 0; i < OWN; i++)
-                if (!strncmp(k_own[i].file, folders[k], len) && !strcmp(k_own[i].file + len + 1, e->d_name)) there[i] = true;
-        if (d) closedir(d);
-    }
+    static char paths[OWN + BB10 + 2][96], emoji[1200];
+    int i, n = 0;
     snprintf(emoji, sizeof(emoji), "%s/NotoColorEmoji.ttf", g_fonts);
-    if (access(emoji, R_OK) != 0 && cap > 0) {
+    if (access(emoji, R_OK) != 0 && n < cap) {
         snprintf(emoji, sizeof(emoji), "%s", FONTS "monotype/NotoColorEmoji.ttf");
-        out[n].path = emoji;
-        out[n].index = 0;
-        out[n].langs = "und-Zsye";
-        if (access(emoji, R_OK) == 0) n++;
+        if (access(emoji, R_OK) == 0) {
+            out[n].path = emoji;
+            out[n].index = 0;
+            out[n].langs = "und-Zsye";
+            out[n].family = NULL;
+            out[n].name = NULL;
+            out[n].weight = 0;
+            out[n].italic = 0;
+            n++;
+        }
     }
     for (i = 0; i < OWN && n < cap; i++) {
-        if (!there[i] || !k_own[i].langs || (i > 0 && !strcmp(k_own[i].file, k_own[i - 1].file))) continue;
-        snprintf(paths[i], sizeof(paths[i]), FONTS "%s", k_own[i].file);
-        out[n].path = paths[i];
+        if (!k_own[i].langs || (i > 0 && !strcmp(k_own[i].file, k_own[i - 1].file))) continue;
+        snprintf(paths[n], sizeof(paths[n]), FONTS "%s", k_own[i].file);
+        if (access(paths[n], R_OK) != 0) continue;
+        out[n].path = paths[n];
         out[n].index = 0;
-        out[n++].langs = k_own[i].langs;
+        out[n].langs = k_own[i].langs;
+        out[n].family = NULL;
+        out[n].name = NULL;
+        out[n].weight = 0;
+        out[n].italic = 0;
+        n++;
+    }
+    for (i = 0; i < BB10 && n < cap; i++) {
+        snprintf(paths[n], sizeof(paths[n]), FONTS "%s", k_bb10[i].file);
+        if (access(paths[n], R_OK) != 0) continue;
+        out[n].path = paths[n];
+        out[n].index = 0;
+        out[n].langs = NULL;
+        out[n].family = k_bb10[i].family;
+        out[n].name = k_bb10[i].name;
+        out[n].weight = k_bb10[i].weight;
+        out[n].italic = k_bb10[i].italic ? 1 : 0;
+        n++;
     }
     return n;
 }

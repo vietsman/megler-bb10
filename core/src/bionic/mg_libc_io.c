@@ -265,15 +265,96 @@ static void mount_android_font_names(const char *guest_root, const mg_fs_font *f
     }
 }
 
+/* A family name of fonts.xml: letters, digits and '-', at most 47 of them. */
+static bool font_family_ok(const char *family)
+{
+    size_t i;
+    if (!family || !family[0]) return false;
+    for (i = 0; family[i]; i++)
+        if (i >= 47 || !((family[i] >= 'a' && family[i] <= 'z') || (family[i] >= '0' && family[i] <= '9') || family[i] == '-')) return false;
+    return true;
+}
+
+/* A name made a family name: lower case, letters and digits kept, a run of anything else one '-'. */
+static void font_slug(const char *name, char *out, size_t cap)
+{
+    size_t n = 0;
+    bool dash = false;
+    for (; name && *name && n + 1 < cap; name++) {
+        char c = *name;
+        if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+            out[n++] = c;
+            dash = false;
+        } else if (n && !dash) {
+            out[n++] = '-';
+            dash = true;
+        }
+    }
+    while (n && out[n - 1] == '-') n--;
+    out[n] = 0;
+}
+
+/* A family's own name as an alias may hold it: letters, digits, spaces and '-', at most 60. */
+static bool font_name_ok(const char *name)
+{
+    size_t i;
+    if (!name || !name[0]) return false;
+    for (i = 0; name[i]; i++)
+        if (i >= 60 || !((name[i] >= 'a' && name[i] <= 'z') || (name[i] >= 'A' && name[i] <= 'Z') || (name[i] >= '0' && name[i] <= '9') || name[i] == ' ' || name[i] == '-'))
+            return false;
+    return true;
+}
+
+/* The root's generic families that the host's own fonts take the place of (BB10's /etc/fontconfig/local.conf), and the
+ * name Android's own family of each is kept under where the root has one. */
+static const struct { const char *root, *host, *keep; } k_host_generics[] = {
+    { "sans-serif", "slate-pro", "roboto" }, { "sans-serif-condensed", "slate-pro-condensed", "roboto-condensed" },
+    { "serif", "georgia", "noto-serif" }, { "monospace", "dejavu-sans-mono", "droid-sans-mono" },
+    { "serif-monospace", "dejavu-sans-mono", NULL }, { "cursive", "comic-sans-ms", NULL },
+};
+
+/* The root's aliases of names the host has no font of, left out where the host gives its fonts. */
+static const char *const k_host_no_aliases[] = { "palatino", "baskerville", "goudy", "ITC Stone Serif", "monaco" };
+
+/* Aliases the host adds for other common names of its families. */
+static const struct { const char *alias, *family; } k_host_aliases[] = {
+    { "slate", "slate-pro" }, { "times", "times-new-roman" }, { "courier", "courier-new" },
+};
+
+static bool host_has_family(const mg_fs_font *fonts, const int *mount, int count, const char *slug)
+{
+    int i;
+    for (i = 0; i < count; i++)
+        if (mount[i] >= 0 && fonts[i].family && !strcmp(fonts[i].family, slug)) return true;
+    return false;
+}
+
+/* A family of the host's in the list: `list_name` is the name the list gives it, `slug` its name in the host's fonts. */
+static size_t put_host_family(char *out, size_t n, size_t cap, const char *list_name, const char *slug, const mg_fs_font *fonts, const int *mount,
+                              const char *rel, int count)
+{
+    int i;
+    n += mg_put(out + n, cap - n, "    <family name=\"%s\">\n", list_name);
+    for (i = 0; i < count; i++) {
+        if (mount[i] < 0 || !fonts[i].family || strcmp(fonts[i].family, slug)) continue;
+        n += mg_put(out + n, cap - n, "        <font weight=\"%d\" style=\"%s\"", fonts[i].weight > 0 ? fonts[i].weight : 400, fonts[i].italic ? "italic" : "normal");
+        if (fonts[i].index) n += mg_put(out + n, cap - n, " index=\"%d\"", fonts[i].index);
+        n += mg_put(out + n, cap - n, ">%s</font>\n", rel + (size_t)mount[i] * 40);
+    }
+    n += mg_put(out + n, cap - n, "    </family>\n");
+    return n;
+}
+
 int mg_fs_host_fonts(const char *guest_root, const char *list, const char *made, const mg_fs_font *fonts, int count, char *said, size_t said_size)
 {
     static const char end[] = "</familyset>";
     const size_t end_len = sizeof(end) - 1;
     size_t size = 0, was_size = 0, head = 0, n, cap, at, said_n = 0;
     u8 *xml, *was;
-    char *out, *guest;
+    char *out, *guest, *rel;
     bool found = false;
-    int i, used = 0;
+    int i, k, used = 0, *mount;
     mg_fs_font *usable;
     if (said && said_size) said[0] = 0;
     if (!guest_root || !list || !made || !fonts || count <= 0) return 0;
@@ -290,58 +371,175 @@ int mg_fs_host_fonts(const char *guest_root, const char *list, const char *made,
         free(xml);
         return 0;
     }
-    cap = size + (size_t)count * 320 + 160;
+    cap = size + (size_t)count * 480 + 4096;
     out = (char *)mg_alloc(cap);
     usable = (mg_fs_font *)mg_alloc((size_t)count * sizeof(*usable));
-    memcpy(out, xml, head);
-    n = head;
-    n += mg_put(out + n, cap - n, "    <!-- The host's own fonts (megler_run_config.host_fonts). -->\n");
+    mount = (int *)mg_alloc((size_t)count * sizeof(*mount));
+    rel = (char *)mg_alloc((size_t)count * 40);
+    /* Each font's file mounted once, as host/<n>.<ext>: a font may be of a named family and of the fallback list both. */
     for (i = 0; i < count; i++) {
         const mg_fs_font *f = &fonts[i];
         const char *ext;
         mg_stat st;
-        if (!f->path || !f->path[0] || f->index < 0 || !font_langs_ok(f->langs) || !mg_path_stat(f->path, &st, NULL) || st.is_dir || !st.size) continue;
-        ext = font_ext(f->path);
-        guest = mg_sprintf("%s/fonts/host/%d%s", guest_root, used, ext);
-        mount_put(guest, f->path, MOUNT_READ_ONLY | MOUNT_HOST_FILE);
-        free(guest);
-        n += mg_put(out + n, cap - n, "    <family lang=\"%s\">\n        <font weight=\"400\" style=\"normal\"", f->langs);
-        if (f->index) n += mg_put(out + n, cap - n, " index=\"%d\"", f->index);
-        n += mg_put(out + n, cap - n, ">host/%d%s</font>\n    </family>\n", used, ext);
-        if (said && said_n + 2 < said_size)
-            said_n += mg_put(said + said_n, said_size - said_n, "%s%s", used ? ", " : "", f->langs);
-        if (said && said_n >= said_size) said_n = said_size - 1;
-        usable[used++] = *f;
+        mount[i] = -1;
+        if (!f->path || !f->path[0] || f->index < 0) continue;
+        if (f->langs ? !font_langs_ok(f->langs) : !f->family) continue;
+        if (f->family && !font_family_ok(f->family)) continue;
+        if (!mg_path_stat(f->path, &st, NULL) || st.is_dir || !st.size) continue;
+        for (k = 0; k < used; k++)
+            if (!strcmp(usable[k].path, f->path) && usable[k].index == f->index) break;
+        if (k < used) {
+            mount[i] = k;
+            if (!usable[k].langs && f->langs) usable[k].langs = f->langs;
+        } else {
+            ext = font_ext(f->path);
+            snprintf(rel + (size_t)used * 40, 40, "host/%d%s", used, ext);
+            guest = mg_sprintf("%s/fonts/%s", guest_root, rel + (size_t)used * 40);
+            mount_put(guest, f->path, MOUNT_READ_ONLY | MOUNT_HOST_FILE);
+            free(guest);
+            usable[used] = *f;
+            mount[i] = used;
+            used++;
+        }
     }
-    if (!used) {
-        free(usable);
+    if (used) {
+        bool defaults = host_has_family(fonts, mount, count, "slate-pro");
+        bool in_family = false, fantasy = false, keep_family = false;
+        size_t at2 = 0;
+        n = 0;
+        /* The root's own list, its generic families the host's where the host gives them, and the aliases of names it has no font of left out. */
+        while (at2 < head) {
+            char buf[512], al_name[64], al_slug[48];
+            size_t len = 0, ll;
+            const char *line = (const char *)xml + at2;
+            while (at2 + len < head && line[len] != '\n') len++;
+            if (at2 + len < head) len++;
+            ll = len < sizeof(buf) - 1 ? len : sizeof(buf) - 1;
+            memcpy(buf, line, ll);
+            buf[ll] = 0;
+            at2 += len;
+            if (in_family) {
+                if (strstr(buf, "</family>")) {
+                    if (keep_family) n += mg_put(out + n, cap - n, "    </family>\n");
+                    keep_family = false;
+                    in_family = false;
+                } else if (keep_family && n + len < cap) {
+                    memcpy(out + n, line, len);
+                    n += len;
+                }
+                continue;
+            }
+            if (defaults) {
+                int g, a;
+                for (g = 0; g < (int)MG_COUNT(k_host_generics); g++) {
+                    char open[96];
+                    snprintf(open, sizeof(open), "<family name=\"%s\">", k_host_generics[g].root);
+                    if (strstr(buf, open) && host_has_family(fonts, mount, count, k_host_generics[g].host)) {
+                        n = put_host_family(out, n, cap, k_host_generics[g].root, k_host_generics[g].host, fonts, mount, rel, count);
+                        in_family = !strstr(buf, "</family>");
+                        keep_family = in_family && k_host_generics[g].keep != NULL;
+                        if (keep_family) n += mg_put(out + n, cap - n, "    <family name=\"%s\">\n", k_host_generics[g].keep);
+                        break;
+                    }
+                }
+                if (g < (int)MG_COUNT(k_host_generics)) continue;
+                if (strstr(buf, "<alias ")) {
+                    const char *q = strstr(buf, "name=\"");
+                    if (q) {
+                        size_t al = 0;
+                        const char *v = q + 6;
+                        bool drop = false;
+                        while (v[al] && v[al] != '"' && al + 1 < sizeof(al_name)) {
+                            al_name[al] = v[al];
+                            al++;
+                        }
+                        al_name[al] = 0;
+                        font_slug(al_name, al_slug, sizeof(al_slug));
+                        if (host_has_family(fonts, mount, count, al_slug)) continue;
+                        if (!strcmp(al_name, "fantasy") && host_has_family(fonts, mount, count, "impact")) {
+                            fantasy = true;
+                            continue;
+                        }
+                        for (a = 0; a < (int)MG_COUNT(k_host_aliases); a++)
+                            if (!strcmp(al_slug, k_host_aliases[a].alias)) drop = true;
+                        for (a = 0; a < (int)MG_COUNT(k_host_no_aliases) && !drop; a++)
+                            if (!strcmp(al_name, k_host_no_aliases[a])) drop = true;
+                        if (drop) continue;
+                    }
+                }
+            }
+            if (n + len < cap) {
+                memcpy(out + n, line, len);
+                n += len;
+            }
+        }
+        n += mg_put(out + n, cap - n, "    <!-- The host's own fonts (megler_run_config.host_fonts). -->\n");
+        /* Named families: a family for each, its faces in order, and its own name an alias where it differs. */
+        for (i = 0; i < count; i++) {
+            const mg_fs_font *f = &fonts[i];
+            int j;
+            if (mount[i] < 0 || !f->family) continue;
+            for (j = 0; j < i; j++)
+                if (mount[j] >= 0 && fonts[j].family && !strcmp(fonts[j].family, f->family)) break;
+            if (j < i) continue;
+            n = put_host_family(out, n, cap, f->family, f->family, fonts, mount, rel, count);
+            if (f->name && strcmp(f->name, f->family) && font_name_ok(f->name)) {
+                char low[64];
+                size_t l;
+                n += mg_put(out + n, cap - n, "    <alias name=\"%s\" to=\"%s\" />\n", f->name, f->family);
+                for (l = 0; f->name[l] && l + 1 < sizeof(low); l++) {
+                    char c = f->name[l];
+                    low[l] = (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;
+                }
+                low[l] = 0;
+                if (strcmp(low, f->name) && strcmp(low, f->family)) n += mg_put(out + n, cap - n, "    <alias name=\"%s\" to=\"%s\" />\n", low, f->family);
+            }
+        }
+        for (i = 0; i < (int)MG_COUNT(k_host_aliases); i++)
+            if (host_has_family(fonts, mount, count, k_host_aliases[i].family))
+                n += mg_put(out + n, cap - n, "    <alias name=\"%s\" to=\"%s\" />\n", k_host_aliases[i].alias, k_host_aliases[i].family);
+        if (fantasy) n += mg_put(out + n, cap - n, "    <alias name=\"fantasy\" to=\"impact\" />\n");
+        /* The fallback families: the fonts with a `lang`. */
+        for (i = 0; i < count; i++) {
+            const mg_fs_font *f = &fonts[i];
+            if (mount[i] < 0 || !f->langs) continue;
+            n += mg_put(out + n, cap - n, "    <family lang=\"%s\">\n        <font weight=\"400\" style=\"normal\"", f->langs);
+            if (f->index) n += mg_put(out + n, cap - n, " index=\"%d\"", f->index);
+            n += mg_put(out + n, cap - n, ">%s</font>\n    </family>\n", rel + (size_t)mount[i] * 40);
+            if (said && said_n + 2 < said_size) said_n += mg_put(said + said_n, said_size - said_n, "%s%s", said_n ? ", " : "", f->langs);
+            if (said && said_n >= said_size) said_n = said_size - 1;
+        }
+        if (n + size - head <= cap) {
+            memcpy(out + n, xml + head, size - head);
+            n += size - head;
+        }
+        free(xml);
+        /* Written when it is not there as it should be: every start of the app but the first, and the first after another font, writes nothing. */
+        was = mg_file_read_all(made, &was_size);
+        if (!was || was_size != n || memcmp(was, out, n)) {
+            char *dir = mg_strdup(made), *slash = strrchr(dir, '/'), *back = strrchr(dir, '\\');
+            if (back && (!slash || back > slash)) slash = back;
+            if (slash) {
+                *slash = 0;
+                mg_path_mkdirs(dir);
+            }
+            free(dir);
+            if (!mg_file_write_all(made, out, n)) used = 0;
+        }
+        free(was);
+        free(out);
+        if (used) {
+            guest = mg_sprintf("%s/etc/fonts.xml", guest_root);
+            mount_put(guest, made, MOUNT_READ_ONLY);
+            free(guest);
+            mount_android_font_names(guest_root, usable, used);
+        }
+    } else {
         free(out);
         free(xml);
-        return 0;
     }
-    memcpy(out + n, xml + head, size - head);
-    n += size - head;
-    free(xml);
-    /* Written when it is not there as it should be: every start of the app but the first, and the first after another font, writes nothing. */
-    was = mg_file_read_all(made, &was_size);
-    if (!was || was_size != n || memcmp(was, out, n)) {
-        char *dir = mg_strdup(made), *slash = strrchr(dir, '/'), *back = strrchr(dir, '\\');
-        if (back && (!slash || back > slash)) slash = back;
-        if (slash) {
-            *slash = 0;
-            mg_path_mkdirs(dir);
-        }
-        free(dir);
-        if (!mg_file_write_all(made, out, n)) used = 0;
-    }
-    free(was);
-    free(out);
-    if (used) {
-        guest = mg_sprintf("%s/etc/fonts.xml", guest_root);
-        mount_put(guest, made, MOUNT_READ_ONLY);
-        free(guest);
-        mount_android_font_names(guest_root, usable, used);
-    }
+    free(rel);
+    free(mount);
     free(usable);
     return used;
 }

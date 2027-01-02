@@ -2857,7 +2857,11 @@ MEGLER_API void megler_nfc_push(const megler_nfc_event *event);
 typedef struct megler_host_font {
     const char *path;       /* the font's file on the host, UTF-8: one the app's process can open and map */
     int index;              /* the face in a collection (.ttc), else 0 */
-    const char *langs;      /* what it is for, as fonts.xml's `lang` says it: "ja", "zh-Hans", "und-Arab und-Hebr" (letters, digits, '-', spaces) */
+    const char *langs;      /* what it is for, as fonts.xml's `lang` says it: "ja", "zh-Hans", "und-Arab und-Hebr" (letters, digits, '-', spaces); NULL for a font that is only named */
+    const char *family;     /* the family's name in fonts.xml: "slate-pro", "georgia" (letters, digits, '-'); NULL for a font only of the fallback list */
+    const char *name;       /* the family's own name, as a page asks for it: "Slate Pro", "Times New Roman"; NULL for none beyond `family` */
+    int weight;             /* 100 to 900; 0 is 400 */
+    int italic;             /* 1 for the italic face of its family */
 } megler_host_font;
 
 typedef struct megler_run_config {

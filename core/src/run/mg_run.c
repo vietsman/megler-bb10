@@ -1644,13 +1644,17 @@ bool mg_run_start(const megler_run_config *config)
     g_config.host_fonts = NULL;
     g_config.host_font_count = 0;
     if (config->host_fonts && config->host_font_count > 0) {
-        int count = config->host_font_count > 64 ? 64 : config->host_font_count, kept = 0;
+        int count = config->host_font_count > 256 ? 256 : config->host_font_count, kept = 0;
         megler_host_font *fonts = (megler_host_font *)mg_alloc((size_t)count * sizeof(*fonts));
         for (i = 0; i < count; i++) {
-            if (!config->host_fonts[i].path || !config->host_fonts[i].langs) continue;
+            if (!config->host_fonts[i].path || (!config->host_fonts[i].langs && !config->host_fonts[i].family)) continue;
             fonts[kept].path = mg_strdup(config->host_fonts[i].path);
             fonts[kept].index = config->host_fonts[i].index;
-            fonts[kept].langs = mg_strdup(config->host_fonts[i].langs);
+            fonts[kept].langs = config->host_fonts[i].langs ? mg_strdup(config->host_fonts[i].langs) : NULL;
+            fonts[kept].family = config->host_fonts[i].family ? mg_strdup(config->host_fonts[i].family) : NULL;
+            fonts[kept].name = config->host_fonts[i].name ? mg_strdup(config->host_fonts[i].name) : NULL;
+            fonts[kept].weight = config->host_fonts[i].weight;
+            fonts[kept].italic = config->host_fonts[i].italic;
             kept++;
         }
         g_config.host_fonts = fonts;

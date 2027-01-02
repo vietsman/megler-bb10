@@ -1448,8 +1448,8 @@ int main(int argc, char **argv)
         /* (The window drawn on the GPU unless the flag gfx-soft says otherwise: gpu.c; every other canvas by gfx.c.) */
         run.gfx = player_gpu_host(player_gfx_host());
         {
-            static megler_host_font fonts[32];
-            run.host_font_count = player_gfx_host_fonts(fonts, 32);
+            static megler_host_font fonts[256];
+            run.host_font_count = player_gfx_host_fonts(fonts, 256);
             run.host_fonts = fonts;
         }
         {

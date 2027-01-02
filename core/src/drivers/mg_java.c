@@ -5626,12 +5626,16 @@ static void mount_host_fonts(void)
         mg_info("java: the host's %d fonts are not added to Android's font list: there is no folder of Megler's to make the list in", count);
         return;
     }
-    if (count > 64) count = 64;
+    if (count > 256) count = 256;
     given = (mg_fs_font *)mg_alloc((size_t)count * sizeof(*given));
     for (i = 0; i < count; i++) {
         given[i].path = fonts[i].path;
         given[i].index = fonts[i].index;
         given[i].langs = fonts[i].langs;
+        given[i].family = fonts[i].family;
+        given[i].name = fonts[i].name;
+        given[i].weight = fonts[i].weight;
+        given[i].italic = fonts[i].italic;
     }
     list = mg_sprintf("%s/etc/fonts.xml", J.root);
     made = mg_sprintf("%s/fonts/%s.xml", megler_dir, J.package);
